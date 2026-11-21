@@ -2,7 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import {
-  Activity, Boxes, Check, ChevronRight, Flag, Sparkles, TriangleAlert, Database, Gauge, Layers, Lightbulb, ListTree, Lock, Minus, Network, Plug, Plus, Zap,
+  Activity, Boxes, Check, ChevronRight, Flag, Sparkles, TriangleAlert, Database, Gauge, Layers, Lightbulb, ListTree, Lock, Minus, Network, Plug, Plus, Zap, Sigma, Cpu, Globe,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 
@@ -184,6 +184,9 @@ const KINDS = {
   consistency: { label: "Consistency",   icon: Lock,     tone: "text-bad bg-bad/10 border-bad/30" },
   scaling:     { label: "Scaling",       icon: Gauge,    tone: "text-ops bg-ops/10 border-ops/30" },
   storage:     { label: "Storage",       icon: Boxes,    tone: "text-os bg-os/10 border-os/30" },
+  math:        { label: "Math",          icon: Sigma,    tone: "text-accent bg-accent/10 border-accent/30" },
+  gpu:         { label: "GPU",           icon: Cpu,      tone: "text-machine bg-machine/10 border-machine/30" },
+  browser:     { label: "Browser",       icon: Globe,    tone: "text-cloud bg-cloud/10 border-cloud/30" },
 } as const;
 
 export type DeepDiveKind = keyof typeof KINDS;
