@@ -3,16 +3,20 @@ title: Kubernetes Internals
 dek: "Follow one `kubectl apply` of a three-replica web service until three containers are serving traffic: the API server every request passes through, the etcd records it writes, the controllers that watch those records and act on them, the kubelet that turns a record into a process, and what gives way first when a cluster gets big."
 readingTime: "~60 min"
 level: "Intermediate"
-versions: "Kubernetes v1.37.0 source and kubernetes.io docs (October 2026) · kind v0.33.0 with kindest/node v1.37.0 (containerd 2.3.4, etcd 3.7.0) on Docker Desktop 28.4.0, linuxkit 6.10.14 aarch64 · standalone etcd 3.6.15 on macOS · Python 3.14.6 for the simulation"
+versions: "Kubernetes v1.37 source and docs · kind with Kubernetes v1.37 (containerd 2.3, etcd 3.7) · standalone etcd 3.6 · Python 3.14"
 prereqs: "a terminal with Docker; containers (chapter 11), how etcd agrees on writes (chapter 27) and how the scheduler picks a node (chapter 36, section 7) help"
-updated: "2026-10-09"
+updated: "2026-12-04"
 ---
 
-You've written a small web service and packaged it as a container image. To keep the example concrete we'll use nginx, the web server, as a stand-in for it. You write a short file, `web.yaml`, saying you want three copies of it running, and you type `kubectl apply -f web.yaml`, using Kubernetes' command-line tool. After roughly a minute, `kubectl get pods` lists three copies, all `Running`, spread over two machines, and requests sent to one address are shared among them. Delete one copy by hand and a replacement appears a few seconds later, without you doing anything.
+On December 11, 2024, OpenAI's services went down for about four hours. The cause, according to the company's [published write-up](https://status.openai.com/incidents/ctrsv3lwd797/write-up), was a monitoring change. A new telemetry service had been rolled out to every Kubernetes cluster, and its configuration made each node send the cluster's API server requests whose cost grew with the size of the cluster. Thousands of nodes did it at once, and the API servers buckled. Between 3:16 and 7:38 PM Pacific, services were degraded or unavailable.
 
-It's tempting to picture `kubectl` logging into those machines and starting the containers. It doesn't. It sends one HTTP request carrying your file, gets back the word `created`, and exits, long before any container exists. No program in the cluster ever receives an instruction like "start three nginx containers on these two machines". Instead, several separate programs, none of which call each other, each notice a change in a shared database, write a change of their own, and go back to waiting. Running containers are the last link in a chain of those writes.
+How it spread is the odd part. The machines doing the real work were fine. But service discovery in those clusters was DNS-based, and it needed the API server, so once the servers were overloaded, services couldn't find each other. Cached DNS answers hid the problem for about twenty minutes, and then it showed. Engineers shrank the clusters, blocked network access to the admin APIs so the servers could recover, and scaled the servers up, which finally gave them enough control to remove the telemetry service.
 
-That arrangement is the core idea of Kubernetes, and it explains both why the system heals itself and how it fails. This chapter asks one question the whole way through: **between `kubectl apply` and a running pod, what happens, and what keeps three copies running afterwards?** We'll watch the whole chain on a real cluster first, then take it apart link by link, from the API server and the database behind it, through the loops that compare what you asked for with what exists, down to the node that starts the process and the rules that route traffic to it, and finish with what breaks first when a cluster grows to thousands of machines.
+So one program, answering requests from a great many others, was the thing everything leaned on. To see why, we'll follow the smallest job you can give Kubernetes. You write a short file, `web.yaml`, asking for three copies of a web server (we'll use nginx as a stand-in for your own service) and run `kubectl apply -f web.yaml`. About a minute later `kubectl get pods` shows three copies running on two machines. Delete one by hand and a replacement appears a few seconds later.
+
+It's tempting to picture `kubectl` logging into those machines and starting containers. It doesn't. It sends one HTTP request, gets back the word `created`, and exits, long before any container exists. Several separate programs, none of which call each other, each notice a change in a shared database, write a change of their own, and go back to waiting. Running containers are the last link in that chain of writes, and the database and the door in front of it are exactly what OpenAI's clusters lost.
+
+This chapter asks one question: **between `kubectl apply` and a running pod, what happens, and what keeps three copies running afterwards?** We'll watch the chain on a real cluster first, then take it apart link by link, from the API server and its database, through the loops that compare what you asked for with what exists, down to the node that starts the process and the rules that route traffic to it. We finish with what breaks first when a cluster gets big, which is where OpenAI's evening came from.
 
 <SectionHeading n="01" id="one-apply">One apply, followed on a real cluster</SectionHeading>
 
@@ -49,11 +53,11 @@ spec:
   ports: [{port: 80}]
 ```
 
-The first part is a **Deployment**, a Kubernetes object that means "keep this many copies of this pod running". A **pod** is the unit Kubernetes runs: one or more containers that are started together on the same machine and share a network address. Ours has one container, nginx. Its `template` is the pod to copy, and `replicas: 3` says how many copies. That template also attaches a **label**, `app: web`, a key and value used as a tag. A Deployment's `selector` is a query over labels, and it's how the Deployment recognises its own pods: any pod labelled `app: web` counts. Lastly, `requests` tells the **scheduler**, the part of Kubernetes that picks a machine for each pod, how much CPU and memory each copy needs; [chapter 36](/topics/36-compute-abstractions#pod-placement) covers what it does with them.
+The first part is a **Deployment**, which means "keep this many copies of this pod running". A **pod** is the unit Kubernetes runs: one or more containers started together on one machine, sharing a network address. Ours has one, nginx. The `template` is the pod to copy, and `replicas: 3` says how many. The template carries a tag, `app: web`, called a **label**, and the Deployment's `selector` is how it recognises its own pods: anything labelled `app: web` counts. The `requests` say how much CPU and memory each copy needs, which the scheduler will use shortly to pick a machine ([chapter 36](/topics/36-compute-abstractions#pod-placement) covers how).
 
 Below the `---` is a **Service**, an object that gives the pods matching its selector a single stable address. Section 10 shows how that address works.
 
-We need a cluster to send this to. A **cluster** is a group of machines, called **nodes**, managed together. **kind** ("Kubernetes in Docker") builds one on a laptop: each node is a Docker container that runs the same Kubernetes programs a real machine would. This configuration asks for one node to run the cluster's own management programs and two worker nodes for our pods:
+We need a cluster to send this to, meaning a group of machines (**nodes**) managed together. **kind** ("Kubernetes in Docker") builds one on a laptop, with each node a Docker container running the same Kubernetes programs a real machine would. This configuration asks for one node to run the cluster's own management programs and two workers for our pods:
 
 ```shell
 cat > kind.yaml <<'EOF'
@@ -68,11 +72,11 @@ kind create cluster --config kind.yaml       # nodes: kind-control-plane, kind-w
 
 <Sub n="1.2" title="Trying it: who wrote what">
 
-Kubernetes components leave notes about what they did, in objects called **Events**. Each Event records which component wrote it (`source.component`), a one-word reason, the object it's about, and a message. They're the easiest way to see who did what after an apply.
+Kubernetes components leave notes about what they did, in objects called **Events**. Each records which component wrote it, a one-word reason, the object it's about, and a message, which makes them the easiest way to see who did what after an apply.
 
-These commands apply the file, wait for the Deployment to finish with `kubectl rollout status`, and then list the Events. `--field-selector involvedObject.kind!=Node` hides the notes the nodes wrote about themselves while starting up. `--sort-by=.metadata.resourceVersion` orders the Events by a counter the cluster increases on every write, so they come out in the order they were written; section 3 explains the counter. `-o custom-columns` picks four fields to print.
+These commands apply the file, wait for the Deployment with `kubectl rollout status`, and list the Events. A field selector hides the notes the nodes wrote about themselves at start-up. `--sort-by=.metadata.resourceVersion` orders Events by a counter that rises on every write, so they come out in write order (section 3 explains it), and `-o custom-columns` picks four fields to print.
 
-<TryIt what="Apply the web service and list who did what, in order" lang="shell" toolchain="kind v0.33.0, Kubernetes v1.37.0, Docker Desktop 28.4.0">
+<TryIt what="Apply the web service and list who did what, in order" lang="shell" toolchain="kind, Kubernetes v1.37">
 ```shell
 kubectl apply -f web.yaml
 kubectl rollout status deploy/web
@@ -119,17 +123,15 @@ Read the `FROM` column top to bottom. Leaving aside the `endpoint-controller` li
 - **`default-scheduler`** saw three pods with no machine assigned and picked a node for each: two on `kind-worker`, one on `kind-worker2`.
 - **`kubelet`**, the agent that runs on every node, saw pods assigned to its own node, downloaded the image and started the containers.
 
-Most of the minute went on downloading the 61 MB image: each pull took roughly 30 seconds. On `kind-worker`, the third pod's pull took 2.6 seconds but 34 "including waiting", because the kubelet pulls one image at a time by default and it queued behind the first pull there. That `FailedToCreateEndpoint` line looks like an error and turns out to be harmless; section 5.3 explains it.
+Most of the minute went on downloading the 61 MB image, roughly 30 seconds per pull. On `kind-worker` the third pod's pull took 2.6 seconds but 34 "including waiting", because the kubelet pulls one image at a time by default and this one queued behind the first. That `FailedToCreateEndpoint` line looks like an error and is harmless. Section 5.3 explains it.
 
 </Sub>
 
 <Sub n="1.3" title="Records, and the programs that watch them">
 
-What the Events show is a pattern, and it's the model for the rest of the chapter. Everything in the cluster is a **record**, a small structured object such as a Deployment, a ReplicaSet or a pod, kept in one shared store. Most records have two halves. The **spec** says what someone wants ("3 replicas of this template"). The **status** says what has been observed ("3 replicas exist, 3 are ready"). Programs called **controllers** each watch one kind of record, compare its spec with what exists, and write whatever records would close the gap. None of them talks to another directly. They only read and write records.
+What the Events show is a pattern, and it's the model for the rest of the chapter. Everything in the cluster is a **record**: a small structured object, such as a Deployment, a ReplicaSet or a pod, kept in one shared store. Most records have two halves. The **spec** says what someone wants ("3 replicas of this template"), and the **status** says what has been observed ("3 exist, 3 are ready"). Programs called **controllers** each watch one kind of record, compare its spec with what exists, and write whatever records would close the gap. None of them talks to another. They only read and write records. That style is **declarative**, because you describe the end state and the system works out the steps. Its opposite is a list of commands like "start a container on node 2".
 
-This style is called **declarative**: you describe the end state you want, and the system works out the steps. Its opposite, **imperative**, is a list of commands ("start a container on node 2").
-
-Programs involved have names worth learning now. Those that manage the cluster as a whole are called the **control plane**: the **API server**, the program every read and write goes through; **etcd**, the database the API server keeps the records in; the scheduler; and the **controller manager**, one process that hosts several dozen controllers, including the Deployment and ReplicaSet controllers. Every node runs a kubelet, and also **kube-proxy**, needed in section 10. Chapter 36 has [the official picture of these parts](/topics/36-compute-abstractions#pod-placement). Here's the apply from the TryIt, as records being written:
+Two programs in the middle of this need names now. The **API server** is the one program every read and write goes through, and **etcd** is the database it keeps the records in. Together with the scheduler and the controller manager, the process that hosts the Deployment and ReplicaSet controllers, they make up the **control plane**. Every node also runs a kubelet. Chapter 36 has [the official picture of these parts](/topics/36-compute-abstractions#pod-placement). Here's the apply as records being written:
 
 <Scene
   title="One apply, as a chain of writes"
@@ -181,11 +183,9 @@ Programs involved have names worth learning now. Those that manage the cluster a
 
 <Why>Why not have kubectl start the containers itself?</Why>
 
-Because the work isn't finished when the containers start. Suppose a node loses power at 3 a.m. If `kubectl` had started the containers directly, nothing would remember that three were wanted, and nobody is awake to run the command again. Because the request is a record, the ReplicaSet controller notices three pods wanted and two existing, and creates another, at 3 a.m. or any other time. So the same loop that started the pods keeps them running.
+Because the work isn't finished when the containers start. Suppose a node loses power at 3 a.m. If `kubectl` had started the containers directly, nothing would remember that three were wanted, and nobody's awake to run the command again. Since the request is a record, the ReplicaSet controller notices three wanted and two existing, and creates another. So the loop that started the pods is also the one that keeps them running.
 
 Kubernetes' authors describe this choice in their 2016 ACM Queue paper, [Borg, Omega, and Kubernetes](https://queue.acm.org/detail.cfm?id=2898444). A controller "compares a desired state (e.g., how many pods should match a label-selector query) against the observed state (the number of such pods that it can find), and takes actions to converge the observed and desired states." They call the whole design "control through choreography": many independent loops, each doing one job, with no central conductor telling them what to do in what order.
-
-Every arrow in the scene went into or out of one box, and that box comes first.
 
 </Sub>
 
@@ -193,9 +193,9 @@ Every arrow in the scene went into or out of one box, and that box comes first.
 
 <Sub n="2.1" title="Why every write goes through one program">
 
-The controllers, the scheduler and the kubelets all need the same records. One obvious design would let each of them read and write the database directly. Kubernetes' predecessors at Google tried two different designs. In Borg, one large central program, the Borgmaster, knew the meaning of every operation and ran the database itself. In Omega, its successor, every component read and wrote a shared store directly, and the store did little more than keep the data and detect conflicting writes.
+Controllers, the scheduler and kubelets all need the same records, and the obvious design lets each of them read and write the database directly. Google's earlier systems had tried two designs. In Borg, one large central program, the Borgmaster, knew the meaning of every operation and ran the database itself. In Omega, its successor, every component read and wrote a shared store directly, and the store did little more than keep the data and detect conflicting writes.
 
-Omega's approach made components independent, but it put every rule into every client. If pods must never have a negative replica count, every program that writes pods has to check that, using the same library at the same version. Kubernetes keeps Omega's independent components and adds one gatekeeper. In the paper's words, it works "by forcing all store accesses through a centralized API server that hides the details of the store implementation and provides services for object validation, defaulting, and versioning."
+Omega made components independent, but it put every rule into every client. If a replica count must never be negative, every program that writes pods has to check that, with the same library at the same version. Kubernetes keeps Omega's independent components and adds one gatekeeper. In the paper's words, it works "by forcing all store accesses through a centralized API server that hides the details of the store implementation and provides services for object validation, defaulting, and versioning."
 
 So the **API server** (`kube-apiserver`) is the only program that talks to etcd. Everything else, including the controllers, the scheduler and every kubelet, is a client of the same HTTP interface that `kubectl` uses. Each record has a URL. Our Deployment lives at `/apis/apps/v1/namespaces/default/deployments/web`: `apps/v1` is the API group and version, `default` is the **namespace** (a named partition of the cluster, usually one per team or application), and `web` is the name. Creating a record is a `POST`, reading it is a `GET`, changing it is a `PUT` or `PATCH`.
 
@@ -214,14 +214,14 @@ Before a request reaches etcd it passes through a fixed series of checks. This p
   paper
 />
 
-1. **Authentication** answers "who is this?" from a client certificate or a token. People usually authenticate with certificates or a single sign-on token. Programs running in pods use a **service account**, an identity the cluster issues to pods, carried as a token. A request with no credentials at all is given the user name `system:anonymous`.
-2. **Authorization** answers "may this user do this verb to this kind of record?" Most clusters use **RBAC** (role-based access control): rules like "the user `alice` may `list` and `get` `pods` in namespace `shop`".
-3. **Admission** runs a chain of plugins called **admission controllers** that may change the object (mutating admission) or reject it (validating admission). Some are built in. Clusters can add their own as **webhooks**, HTTP services the API server calls before storing an object.
-4. **Validation** checks the object against its schema, and **defaulting** fills in every field you left out. Then the record is written to etcd.
+1. **Authentication** answers "who is this?" from a client certificate or a token. People usually use certificates or a single sign-on token, and programs in pods use a **service account**, an identity the cluster issues to pods. A request with no credentials is treated as the user `system:anonymous`.
+2. **Authorization** answers "may this user do this verb to this kind of record?" Most clusters use **RBAC** (role-based access control), with rules like "`alice` may `list` and `get` `pods` in namespace `shop`".
+3. **Admission** runs plugins called **admission controllers** that may change the object or reject it. Some are built in, and clusters can add their own as **webhooks**, HTTP services the API server calls before storing an object.
+4. **Validation** checks the object against its schema, **defaulting** fills in every field you left out, and then the record is written to etcd.
 
-Each stage can be watched turning a request away. First, `curl` sends a request with no credentials at all. Next, `kubectl --as` sends one as the `default` namespace's service account, an identity that exists but has been granted nothing. Then a patch tries to set the replica count to −1. Finally, a `jsonpath` query prints the `tolerations` of one of our pods, a field we never wrote. (A toleration lets a pod stay on, or be placed on, a node carrying a matching mark called a taint; chapter 36 explains both.)
+Each stage can be watched turning a request away. First, `curl` sends a request with no credentials. Next, `kubectl --as` sends one as the `default` namespace's service account, which exists but has been granted nothing. Then a patch tries to set the replica count to −1. Finally, a `jsonpath` query prints the `tolerations` of one of our pods, a field we never wrote. (A toleration lets a pod stay on a node carrying a matching mark called a taint. Chapter 36 explains both.)
 
-<TryIt what="Watch the API server turn requests away at each stage" lang="shell" toolchain="kind v0.33.0, Kubernetes v1.37.0">
+<TryIt what="Watch the API server turn requests away at each stage" lang="shell" toolchain="kind, Kubernetes v1.37">
 ```shell
 SERVER=$(kubectl config view --minify -o jsonpath='{.clusters[0].cluster.server}')
 curl -sk $SERVER/api/v1/namespaces/default/pods | grep message
@@ -239,9 +239,9 @@ The Deployment "web" is invalid: spec.replicas: Invalid value: -1: must be great
 </Output>
 </TryIt>
 
-The anonymous request got through authentication, as the user `system:anonymous`, and was stopped by authorization. Our service account was identified correctly and also stopped by authorization, because nobody granted it permission to list pods. A negative replica count passed both and was stopped by validation, before anything was stored. The last line shows admission at work: an admission controller called `DefaultTolerationSeconds` added two tolerations to every pod, which let a pod stay on a node that has stopped responding for 300 seconds before it's moved. Section 9.4 comes back to those 300 seconds.
+That anonymous request got through authentication, as `system:anonymous`, and was stopped by authorization. Our service account was identified correctly and also stopped there, because nobody granted it permission to list pods. A negative replica count passed both and was stopped by validation, before anything was stored. The last line shows admission at work: a built-in controller, `DefaultTolerationSeconds`, added two tolerations to every pod, so a pod stays on a node that has stopped responding for 300 seconds before it's moved. Section 9.4 comes back to those 300 seconds.
 
-Requests from the scheduler and the controllers go through this same pipeline, and that's why there's only one door. Once a request passes all of it, the API server writes the record to etcd. So what does that record look like there?
+Requests from the scheduler and the controllers go through this same pipeline. Once a request passes, the API server writes the record to etcd.
 
 </Sub>
 
@@ -249,11 +249,11 @@ Requests from the scheduler and the controllers go through this same pipeline, a
 
 <Sub n="3.1" title="A Deployment inside etcd">
 
-**etcd** is a key-value store: it maps keys (strings) to values (bytes). It keeps several copies on different machines and uses the Raft algorithm to agree on every write, so a write it acknowledges survives the loss of a minority of its members. [Chapter 27](/topics/27-consensus) follows a single write through that algorithm, so here we can treat etcd as one reliable store and look at what Kubernetes puts in it.
+**etcd** is a key-value store, mapping keys (strings) to values (bytes). It keeps copies on several machines and uses the Raft algorithm to agree on every write, so an acknowledged write survives the loss of a minority of its members. [Chapter 27](/topics/27-consensus) follows one write through that algorithm, so here we can treat etcd as one reliable store and look at what Kubernetes puts in it.
 
-The API server stores each record under a key built from its kind, namespace and name, below the prefix `/registry`. In kind, the control-plane node runs etcd as a pod, so we can run etcd's own client, `etcdctl`, inside it with `kubectl exec`. It needs etcd's certificates, kept at fixed paths on that node; the shell function below just saves typing them each time. `--keys-only` prints keys without values, and `-w fields` prints every field of the reply on its own line.
+The API server stores each record under a key built from its kind, namespace and name, below the prefix `/registry`. In kind the control-plane node runs etcd as a pod, so we can run etcd's own client, `etcdctl`, inside it with `kubectl exec`. It needs etcd's certificates from fixed paths on that node, and the shell function saves typing them. `--keys-only` prints keys without values, and `-w fields` prints each field of the reply on its own line.
 
-<TryIt what="Find the web service's records inside etcd" lang="shell" toolchain="kind v0.33.0, Kubernetes v1.37.0, etcd 3.7.0">
+<TryIt what="Find the web service's records inside etcd" lang="shell" toolchain="kind, Kubernetes v1.37">
 ```shell
 etcdctl() {
   kubectl -n kube-system exec etcd-kind-control-plane -- etcdctl \
@@ -288,21 +288,21 @@ k8s
 </Output>
 </TryIt>
 
-Every record from section 1 is here as one key: the Deployment, the ReplicaSet, the three pods, the Service, and two records we didn't write, which list the pods behind the Service (section 10). Each value starts with the letters `k8s`, because the API server stores records in **protobuf**, a compact binary encoding, behind a short `k8s` header, so a pod takes roughly 3.4 KB in etcd against nearly 8 KB as the JSON `kubectl` shows you.
+Every record from section 1 is here as one key: the Deployment, the ReplicaSet, the three pods, the Service, and two records we didn't write that list the pods behind the Service (section 10). Each value starts with the letters `k8s`, because the API server stores records in **protobuf**, a compact binary encoding, so a pod takes roughly 3.4 KB in etcd against nearly 8 KB as the JSON `kubectl` shows.
 
-Those three numbers in the middle are the interesting part. `Version: 7` says this key has been written seven times. You wrote it once. Six more came from the Deployment controller, which notes which version of the template is current and updates the Deployment's status as replicas are created and become ready. `ModRevision: 783` is a number etcd stamped on the latest of those writes, and it's exactly the Deployment's **resourceVersion**, the field `kubectl` shows. To see where those numbers come from, we need a small etcd of our own.
+Look at the three numbers in the middle. `Version: 7` says this key has been written seven times, and you wrote it once. The other six came from the Deployment controller, which updates the Deployment's status as replicas are created and become ready. `ModRevision: 783` is a number etcd stamped on the latest write, and it's exactly the Deployment's **resourceVersion**, the field `kubectl` shows. To see where those numbers come from, we need a small etcd of our own.
 
 </Sub>
 
 <Sub n="3.2" title="Revisions: a number for every change">
 
-etcd keeps one counter for the whole store, the **revision**. Every write, to any key, increases it by one, and the write is stamped with the new value. Each key remembers the revision that created it (`CreateRevision`), the revision of its latest change (`ModRevision`), and how many times it has changed (`Version`). etcd also keeps the old values: writing a key adds a new version and leaves the previous one in place. This is called **multi-version concurrency control**, or MVCC. So you can read the store as it was at an earlier revision, and ask for every change after a given revision.
+etcd keeps one counter for the whole store, the **revision**. Every write to any key raises it by one and is stamped with the new value. Each key remembers the revision that created it (`CreateRevision`), the revision of its latest change (`ModRevision`), and how many times it has changed (`Version`). etcd also keeps old values: writing a key adds a version and leaves the previous one in place. This is **multi-version concurrency control**, or MVCC. So you can read the store as it was at an earlier revision, and ask for every change after a given revision.
 
-Kept forever, old versions would fill the disk, so they are discarded on request. **Compaction** at revision *n* throws away every superseded value older than *n*. After that, nobody can read or replay history from before *n*.
+Kept forever, old versions would fill the disk, so they're discarded on request. **Compaction** at revision *n* throws away every superseded value older than *n*, and after that nobody can read or replay history from before *n*.
 
-This experiment starts a throwaway, single-member etcd on your machine (`brew install etcd` installs it, or run the `quay.io/coreos/etcd` image). Run it in a new terminal, so that `etcdctl` is the real client again and not the function from the last experiment. It writes our Deployment key twice and a pod key once, reads the Deployment's fields, reads it again as of revision 2 with `--rev=2`, and replays every change since revision 2 with `watch --rev=2`. A watch waits for more changes forever, so the script stops it after a second. Then it compacts at revision 4 and tries both again.
+This experiment starts a throwaway single-member etcd on your machine (`brew install etcd`, or the `quay.io/coreos/etcd` image). Run it in a new terminal, so `etcdctl` is the real client and not the function from the last experiment. It writes our Deployment key twice and a pod key once, reads the Deployment's fields, reads it again as of revision 2 with `--rev=2`, and replays every change since revision 2 with `watch --rev=2`. A watch waits forever, so the script stops it after a second. Then it compacts at revision 4 and tries both again.
 
-<TryIt what="Revisions, time travel and compaction in a one-member etcd" lang="shell" toolchain="etcd 3.6.15 on macOS 26.5.1">
+<TryIt what="Revisions, time travel and compaction in a one-member etcd" lang="shell" toolchain="etcd 3.6">
 ```shell
 etcd --data-dir demo.etcd 2>etcd.log &      # a throwaway one-member etcd on localhost:2379
 sleep 2
@@ -344,23 +344,19 @@ watch was canceled (etcdserver: mvcc: required revision has been compacted)
 </Output>
 </TryIt>
 
-A fresh store starts at revision 1, so our three writes became revisions 2, 3 and 4. Our Deployment key was created at 2 and last changed at 4, and it has two versions. Reading at `--rev=2` returned `replicas: 3`, the value as it was then. Watching from revision 2 replayed all three writes in order, the pod in between, so a program that had stopped at revision 2 could catch up exactly. After compacting at 4, both requests for revision 2 fail, because that history no longer exists.
+A fresh store starts at revision 1, so our three writes became revisions 2, 3 and 4. Our Deployment key was created at 2 and last changed at 4, and it has two versions. Reading at `--rev=2` returned `replicas: 3`, the value as it was then. Watching from revision 2 replayed all three writes in order, so a program that stopped at revision 2 could catch up exactly. After compacting at 4, both requests for revision 2 fail, because that history no longer exists.
 
-Every one of those ideas is in Kubernetes. A record's resourceVersion is its key's ModRevision. Kubernetes' API server compacts etcd every five minutes by default (`DefaultCompactInterval` in its storage code), so Kubernetes history is short. And a program that falls too far behind gets an error and has to start over, which section 4 will show from the Kubernetes side.
-
-<Callout label="Design implication">
-A resourceVersion is a position in one cluster-wide history, so it's more than a version number for one object. Two records of the same kind can be compared ("was this pod written after that one?"), and since Kubernetes 1.35 every conformant API server must keep them orderable that way. Section 5.3 shows a controller relying on exactly that.
-</Callout>
+Every one of those ideas is in Kubernetes. A record's resourceVersion is its key's ModRevision, so it's a position in one cluster-wide history and not just a version number for one object. Two records of the same kind can be compared ("was this pod written after that one?"), and since Kubernetes 1.35 every conformant API server must keep them orderable that way. Section 5.3 shows a controller relying on it. Kubernetes' API server compacts etcd every five minutes by default (`DefaultCompactInterval` in its storage code), so Kubernetes history is short. A program that falls too far behind gets an error and has to start over, which section 4 shows from the Kubernetes side.
 
 </Sub>
 
 <Sub n="3.3" title="How much etcd can hold">
 
-etcd was built for small, important data, and its limits say so. Per the [etcd limits page](https://etcd.io/docs/v3.6/dev-guide/limit/), one request may be at most 1.5 MiB by default. And the whole database has a default **space quota** of 2 GiB (the `DBSizeQuota` of 2,147,483,648 bytes in the TryIt), and 8 GiB is the suggested maximum for normal environments; etcd warns at startup if you configure more. Kubernetes adds its own, smaller limits on top, such as the 1 MiB maximum for the data in a **ConfigMap**, an object that holds configuration for pods to read.
+etcd was built for small, important data, and its limits say so. Per the [etcd limits page](https://etcd.io/docs/v3.6/dev-guide/limit/), one request may be at most 1.5 MiB by default, and the whole database has a default **space quota** of 2 GiB (the `DBSizeQuota` of 2,147,483,648 bytes in the TryIt). 8 GiB is the suggested maximum, and etcd warns at startup if you configure more. Kubernetes adds smaller limits of its own, such as 1 MiB for the data in a **ConfigMap**, an object that holds configuration for pods to read.
 
-What happens at the quota is severe. According to [etcd's maintenance guide](https://etcd.io/docs/v3.6/op-guide/maintenance/), etcd then raises a cluster-wide alarm and "only accepts key reads and deletes". For Kubernetes that means no new pods, no status updates and no scaling until someone deletes data, defragments, and clears the alarm. **Defragmentation** is needed because compaction frees space inside etcd's file without returning it to the filesystem; it rebuilds the file and blocks that member while it runs, so it's done one member at a time.
+What happens at the quota is severe. According to [etcd's maintenance guide](https://etcd.io/docs/v3.6/op-guide/maintenance/), etcd raises a cluster-wide alarm and "only accepts key reads and deletes". For Kubernetes that means no new pods, no status updates and no scaling until someone deletes data, defragments, and clears the alarm. **Defragmentation** is needed because compaction frees space inside etcd's file without returning it to the filesystem. It rebuilds the file and blocks that member while it runs, so it's done one member at a time. That's why a cluster is a poor general-purpose database: large ConfigMaps, custom objects holding logs, and controllers that write status on every tiny change all grow etcd and its history, against a ceiling every team on the cluster shares.
 
-Production clusters run three or five etcd members so that losing one doesn't stop writes. The most common layout, which kubeadm (the standard tool for setting up clusters) calls "stacked", puts one etcd member on each control-plane machine:
+Production clusters run three or five etcd members, so that losing one doesn't stop writes. In the most common layout, which kubeadm (the standard cluster setup tool) calls "stacked", each control-plane machine runs one member:
 
 <Picture
   src="/images/chapters/60-kubernetes-internals/stacked-etcd-topology.png"
@@ -371,10 +367,6 @@ Production clusters run three or five etcd members so that losing one doesn't st
   paper
 />
 
-<Callout label="Common mistake" kind="warn">
-Using the cluster as a general-purpose database. Large ConfigMaps, custom objects that hold logs or results, and a controller that writes status on every tiny change all grow etcd and its history. That 8 GiB ceiling is shared by every team on the cluster, and hitting the quota makes the whole cluster read-only.
-</Callout>
-
 Revisions also do something more useful than limiting history. They let any program ask "what has changed since revision *n*?", and that is how every component in section 1 noticed its turn had come.
 
 </Sub>
@@ -383,7 +375,7 @@ Revisions also do something more useful than limiting history. They let any prog
 
 <Sub n="4.1" title="Polling costs too much">
 
-The ReplicaSet controller has to notice when one of our pods disappears. An obvious way is to ask every second: list all the pods, count them, compare. Now scale that up to the largest cluster Kubernetes supports, 5,000 nodes and 150,000 pods (section 12). Every kubelet needs its own pods, so 5,000 kubelets each asking once a second is 5,000 list requests a second, and each one makes the API server look through 150,000 pods for the 30 or so on that node: 750 million pod checks every second, almost all of them finding nothing new. A controller that lists every pod gets 150,000 × 3.4 KB, roughly half a gigabyte, from etcd on every poll.
+Somehow the ReplicaSet controller has to notice when one of our pods disappears. An obvious way is to ask every second: list all the pods, count them, compare. Scale that up to the largest cluster Kubernetes supports, 5,000 nodes and 150,000 pods (section 12). Every kubelet needs its own pods, so 5,000 kubelets asking once a second is 5,000 list requests a second, and each makes the API server look through 150,000 pods for the 30 or so on that node. That's 750 million pod checks a second, almost all finding nothing new. A controller that lists every pod gets 150,000 × 3.4 KB, roughly half a gigabyte, from etcd on every poll.
 
 Almost all of that work answers "has anything changed?" with "no". What we want is for the API server to tell each program when something changes, and to say nothing otherwise.
 
@@ -391,11 +383,11 @@ Almost all of that work answers "has anything changed?" with "no". What we want 
 
 <Sub n="4.2" title="A watch picks up where a list left off">
 
-That's what a **watch** is. A client first does a **list**, which returns the current records and also one resourceVersion for the list as a whole, meaning "this is the state as of revision *n*". Then it opens a watch from *n*, a long-lived HTTP response that streams one event per change: `ADDED`, `MODIFIED` or `DELETED`, each with the full new record. If the connection breaks, the client reconnects from the last resourceVersion it saw and misses nothing, exactly like `etcdctl watch --rev` in section 3.2.
+That's what a **watch** is. A client first does a **list**, which returns the current records and one resourceVersion for the whole list, meaning "this is the state as of revision *n*". Then it opens a watch from *n*, a long-lived HTTP response that streams one event per change: `ADDED`, `MODIFIED` or `DELETED`, each with the full new record. If the connection breaks, the client reconnects from the last resourceVersion it saw and misses nothing, like `etcdctl watch --rev` in section 3.2.
 
-`kubectl` can show you the stream. `--watch` keeps the command running and prints each change, and `--output-watch-events` adds the event type as the first column. This script runs it in the background, scales the Deployment to four replicas, waits, and scales it back to three. Its last command opens a raw watch from resourceVersion 1, a position long gone, and `--request-timeout` makes it give up after five seconds instead of waiting.
+`kubectl` can show you the stream. `--watch` keeps the command running and prints each change, and `--output-watch-events` adds the event type as a first column. This script runs it in the background, scales the Deployment to four replicas and back to three, and finally opens a raw watch from resourceVersion 1, a position long gone, giving up after five seconds.
 
-<TryIt what="Watch the pod list while scaling up and down, then ask for history that's gone" lang="shell" toolchain="kind v0.33.0, Kubernetes v1.37.0">
+<TryIt what="Watch the pod list while scaling up and down, then ask for history that's gone" lang="shell" toolchain="kind, Kubernetes v1.37">
 ```shell
 kubectl get pods -l app=web --watch --output-watch-events &
 sleep 2; kubectl scale deploy web --replicas=4
@@ -427,23 +419,23 @@ DELETED    web-95c78cc8b-vkdzv   0/1     Completed           0          12s
 </Output>
 </TryIt>
 
-Those first three `ADDED` lines are the list: the state as it was when the watch began, delivered as if each pod had just been added. Every line after that is one write to the fourth pod's record, and you can name the writer of each. The ReplicaSet controller created it (`ADDED`, `Pending`). The scheduler wrote a node name into it (`MODIFIED`, still `Pending`). The kubelet then reported the container being created, and running, in separate status writes. Scaling down produced the same story in reverse: `Terminating` means a deletion has been requested and the record has been marked with the time, the kubelet stopped the container and reported it in a few more status writes (`Completed`), and the final `DELETED` is the record leaving etcd.
+Those first three `ADDED` lines are the list: the state when the watch began, delivered as if each pod had just been added. Every line after that is one write to the fourth pod's record, and you can name each writer. First the ReplicaSet controller created it (`ADDED`, `Pending`). Then the scheduler wrote a node name into it (`MODIFIED`, still `Pending`), and the kubelet reported the container being created, then running, in separate status writes. Scaling down tells the story in reverse: `Terminating` means a deletion was requested and the record is stamped with the time, the kubelet stopped the container and reported it in a few more status writes (`Completed`), and the final `DELETED` is the record leaving etcd.
 
-The last line is the error a client gets when it asks for history the server no longer holds: HTTP status **410 Gone**, reason `Expired`. In brackets, 437 is the oldest position the server could still replay from. A client that receives this has to throw away what it knows, list again, and watch from the new list's resourceVersion.
+The last line is what a client gets when it asks for history the server no longer holds: HTTP status **410 Gone**, reason `Expired`. In brackets, 437 is the oldest position the server could still replay from. A client that gets this has to throw away what it knows, list again, and watch from the new list's resourceVersion.
 
 </Sub>
 
 <Sub n="4.3" title="One watch on etcd, many watchers">
 
-If every one of 5,000 kubelets opened its own watch on etcd, etcd would be sending each pod change 5,000 times. The API server avoids that with a **watch cache**: for each kind of record it holds one watch on etcd, keeps the current objects and a window of recent changes in memory, and serves every client's lists and watches from there, filtering for each client. A kubelet asks for pods whose `spec.nodeName` is its own node, and only those changes are sent to it.
+If every one of 5,000 kubelets opened its own watch on etcd, etcd would send each pod change 5,000 times. The API server avoids that with a **watch cache**: for each kind of record it holds one watch on etcd, keeps the current objects and a window of recent changes in memory, and serves every client's lists and watches from there, filtering for each client. A kubelet asks for pods whose `spec.nodeName` is its own node, and only those changes are sent to it.
 
-That's why the 410 above talks about position 437 and not about etcd's compaction. This window lives in the API server's memory, and the [API concepts docs](https://kubernetes.io/docs/reference/using-api/api-concepts/#efficient-detection-of-changes) say to expect changes from about the last 5 minutes to be kept; on our young cluster it already started at 437. To keep idle watchers from falling out of the window, the API server can send **bookmark** events that carry nothing but a newer resourceVersion, so a client that reconnects can start from a recent position even if none of its objects changed.
+That's why the 410 above talks about position 437 and not about etcd's compaction. That window lives in the API server's memory, and the [API concepts docs](https://kubernetes.io/docs/reference/using-api/api-concepts/#efficient-detection-of-changes) say to expect about the last 5 minutes of changes to be kept. On our young cluster it already started at 437. To keep idle watchers from falling out of the window, the API server can send **bookmark** events that carry nothing but a newer resourceVersion, so a client that reconnects can start from a recent position even if none of its objects changed.
 
 </Sub>
 
 <Sub n="4.4" title="Informers: each program's copy of the cluster">
 
-Writing list, watch, reconnect and relist correctly in every program would be tedious and easy to get wrong, so Kubernetes' Go client library, client-go, packages them as an **informer**. An informer keeps a local, in-memory copy of every record of one kind, its **cache**, kept up to date by a list followed by a watch. It calls handlers when records are added, updated or deleted. A controller's handlers don't do the work themselves. They put the *name* of the object that needs attention into a **work queue**, and worker threads take names off the queue and process them.
+Writing list, watch, reconnect and relist correctly in every program would be tedious and easy to get wrong, so Kubernetes' Go client library, client-go, packages them as an **informer**. An informer keeps a local in-memory copy of every record of one kind, its **cache**, up to date through a list followed by a watch, and calls handlers when records are added, updated or deleted. A controller's handlers don't do the work themselves. They put the *name* of the object that needs attention into a **work queue**, and worker threads take names off it.
 
 <Scene
   title="An informer feeding the ReplicaSet controller"
@@ -479,9 +471,7 @@ Writing list, watch, reconnect and relist correctly in every program would be te
   ]}
 />
 
-Two details make this scale. First, the queue holds names, and a name already in the queue isn't added twice, so a burst of a hundred updates to one ReplicaSet's pods costs one reconcile. And informers are shared: the controller manager runs dozens of controllers but keeps one pod informer, so the API server sends each pod change to it once. Kubernetes' guidelines for writing controllers ([controllers.md](https://github.com/kubernetes/community/blob/main/contributors/devel/sig-api-machinery/controllers.md)) say to use shared informers because it "saves us connections against the API server, duplicate serialization costs server-side, duplicate deserialization costs controller-side, and duplicate caching costs controller-side."
-
-The worker in the scene did something specific with the event: it ignored what the event said and looked at the whole state. That choice is the subject of the next section.
+Two details make this scale. The queue holds names, and a name already in the queue isn't added twice, so a burst of a hundred updates to one ReplicaSet's pods costs one reconcile. And informers are shared: the controller manager runs dozens of controllers but keeps one pod informer, so the API server sends each pod change to it once. The guidelines for writing controllers ([controllers.md](https://github.com/kubernetes/community/blob/main/contributors/devel/sig-api-machinery/controllers.md)) say to use shared informers because it "saves us connections against the API server, duplicate serialization costs server-side, duplicate deserialization costs controller-side, and duplicate caching costs controller-side."
 
 </Sub>
 
@@ -489,15 +479,15 @@ The worker in the scene did something specific with the event: it ignored what t
 
 <Sub n="5.1" title="Acting on events, and how it breaks">
 
-The obvious way to write the ReplicaSet controller is to react to each event: when a pod is deleted, create one. When `replicas` goes up by two, create two. That's called **edge-triggered**, a term from electronics, where an edge-triggered circuit reacts at the moment a signal changes. Its alternative, **level-triggered**, reacts to the signal's current value whenever it looks. Applied to controllers, an edge-triggered controller acts on what the event says changed, and a level-triggered one uses the event only as a prompt to compare the whole current state with the goal.
+The obvious way to write the ReplicaSet controller is to react to each event: when a pod is deleted, create one, and when `replicas` goes up by two, create two. That's **edge-triggered**, a term from electronics, where an edge-triggered circuit reacts at the moment a signal changes. A **level-triggered** one reacts to the signal's current value whenever it looks. For controllers, an edge-triggered one acts on what the event says changed, and a level-triggered one uses the event only as a prompt to compare the whole current state with the goal.
 
-The edge-triggered version breaks whenever it misses an event, and there are three everyday ways to miss one:
+Edge-triggered code breaks whenever it misses an event, and there are three everyday ways to miss one:
 
-- **The controller was down.** The controller manager restarts, say during an upgrade, and pods are deleted in the meantime. Nobody was watching, so those deletions are never delivered.
-- **The watch expired.** A client that gets 410 Gone lists again. That list shows what exists now. A pod that was deleted during the gap is missing from it, and no `DELETED` event will ever arrive for it.
+- **The controller was down.** The controller manager restarts during an upgrade, and pods are deleted in the meantime. Nobody was watching, so those deletions are never delivered.
+- **The watch expired.** A client that gets 410 Gone lists again, and that list shows only what exists now. A pod deleted during the gap is simply missing, and no `DELETED` event will ever arrive for it.
 - **Changes were merged.** Your `replicas` went from 2 to 5 and then to 3 within a second. Depending on timing, the controller might see both changes, one of them, or only the final value.
 
-Kubernetes' API conventions put the rule directly: "if a value is changed from 2 to 5 in one PUT and then back down to 3 in another PUT the system is not required to 'touch base' at 5 before changing the `status` to 3. In other words, the system's behavior is *level-based* rather than *edge-based*. This enables robust behavior in the presence of missed intermediate state changes." The controller guidelines say the same thing more bluntly: "Level driven, not edge driven", because "your controller may be off for an indeterminate amount of time before running again."
+Kubernetes' API conventions put the rule directly: "if a value is changed from 2 to 5 in one PUT and then back down to 3 in another PUT the system is not required to 'touch base' at 5 before changing the `status` to 3." They call this behaviour *level-based*, and say it "enables robust behavior in the presence of missed intermediate state changes." The controller guidelines are blunter: "Level driven, not edge driven", because "your controller may be off for an indeterminate amount of time before running again."
 
 </Sub>
 
@@ -541,24 +531,13 @@ func (rsc *ReplicaSetController) manageReplicas(ctx context.Context, activePods 
 
 The first line is the whole controller in miniature: the number of pods it can find minus the number wanted. Nothing in the function asks which event woke it up. (`burstReplicas`, 500, caps how many pods one pass changes, and creates go out in batches of 1, 2, 4, 8, so a ReplicaSet whose pods all fail the same way stops after the first failure.)
 
-The small simulation below makes the difference concrete. A `Cluster` holds a set of pod names. Its `edge` controller creates a pod when told "pod deleted". The `level` controller ignores the event and compares counts. Both face the same afternoon: three pods are running, a node dies and takes two of them while the controller is restarting, so those two deletions are never delivered, and later one more pod dies and its event does arrive.
+A small simulation makes the difference concrete. A `Cluster` holds a set of pod names. Its `edge` controller creates a pod when told "pod deleted". The `level` controller ignores the event and compares counts. Both face the same afternoon: three pods are running, a node dies and takes two of them while the controller is restarting, so those two deletions are never delivered, and later one more pod dies and its event does arrive.
 
-<Predict
-  q="After that afternoon, how many pods does the edge-triggered controller leave running? (Three were wanted.)"
-  options={[
-    "3: it creates a pod for every deletion",
-    "1: it only replaced the one deletion it heard about",
-    "2: it notices the restart and creates one extra",
-    "0: it crashes on the missing events",
-  ]}
-  answer={1}
->
-That node took two pods while nobody was watching, leaving one. The edge controller reacts only to the event that reached it: the last pod dying, which it replaces. So it ends with one pod, and nothing will ever tell it about the two that vanished. The level controller, woken by its own restart, counts one pod and creates two; when the last original pod dies, it counts two and creates one more.
-</Predict>
+Before you run it, work out what the edge-triggered controller will do. It reacts only to events that reach it. A node took two pods while nobody was watching, leaving one, and the only event it hears is that last pod dying, which it replaces. So it should end with one pod, and nothing will ever tell it about the two that vanished. Woken by its own restart, the level controller counts one pod and creates two. When the last original dies, it counts two and creates one more.
 
 Its second half runs the level controller against a lagging cache, the normal situation for every real controller, as the scene in section 4.4 showed. Its `reconcile` subtracts what the cache shows from 3, and the second version also subtracts the pods it has already asked for and not yet seen.
 
-<TryIt what="Edge- and level-triggered controllers, missed events and a stale cache" lang="python" toolchain="Python 3.14.6, macOS 26.5.1">
+<TryIt what="Edge- and level-triggered controllers, missed events and a stale cache" lang="python" toolchain="Python 3.14">
 ```python
 # Three pods for "web", two controllers, and a watch that misses things.
 class Cluster:
@@ -622,7 +601,7 @@ stale cache, expectations:  pods=3
 </Output>
 </TryIt>
 
-Those first two lines are the Predict: the edge controller ends with one pod, and the level controller with three. Notice that the level controller recovered at the restart itself, when it was woken by an event ("controller restarted") that said nothing about pods. Any event, or a timer, is enough of a reason to look.
+Those first two lines match the prediction: the edge controller ends with one pod, and the level controller with three. Notice that the level controller recovered at the restart itself, when it was woken by an event ("controller restarted") that said nothing about pods. Any event, or a timer, is reason enough to look.
 
 Its last two lines show that level-triggering alone isn't enough. A controller that trusts a stale cache counts zero pods twice and creates six.
 
@@ -668,12 +647,12 @@ The ReplicaSet controller handles this with **expectations**: before creating po
   ]}
 />
 
-Since Kubernetes 1.36 the ReplicaSet controller has a second, more general guard ([KEP-5647](https://kep.k8s.io/5647), beta and on by default). It records the resourceVersion of each write it makes, and before reconciling it checks that its cache has caught up to at least that position. That check only works because resourceVersions can be compared (section 3.2). If the cache is behind, the controller puts the work back in the queue and tries again shortly.
+Since Kubernetes 1.36 the ReplicaSet controller has a second, more general guard ([KEP-5647](https://kep.k8s.io/5647), beta and on by default). It records the resourceVersion of each write it makes and checks, before reconciling, that its cache has caught up to at least that position. That only works because resourceVersions can be compared (section 3.2). If the cache is behind, the work goes back in the queue to retry shortly.
 
-Now we can explain the odd line in section 1. The endpoints controller, which maintains the older `Endpoints` record for each Service, tried to create the `web` Endpoints record and was told it already existed. It's probably this section's story: it had created the record a moment earlier, its cache hadn't caught up, and its next pass tried again. After the API server refused the duplicate, a later pass with a fresh view found the record. Stale caches are normal; what matters is that the store refuses impossible writes and the next pass repairs the rest.
+Now we can explain the odd line in section 1, where the endpoints controller, which keeps the older `Endpoints` record for each Service, tried to create the `web` record and was told it already existed. It's probably this section's story: it had created the record a moment earlier, its cache hadn't caught up, and its next pass tried again. So the API server refused the duplicate, and a later pass with a fresh view found the record. Stale caches are normal. What matters is that the store refuses impossible writes and the next pass repairs the rest.
 
 <Callout label="Design implication">
-If you write a controller, make every pass safe to repeat. It will run on stale data, be interrupted halfway, run twice for one change and miss changes entirely. A pass that computes "what's missing" from the current state and creates only that, using names or expectations so a repeat doesn't double up, survives all of it.
+If you write a controller, make every pass safe to repeat. It will run on stale data, be interrupted halfway, run twice for one change and miss changes entirely. A pass that computes what's missing from the current state and creates only that, using names or expectations so a repeat doesn't double up, survives all of it.
 </Callout>
 
 </Sub>
@@ -682,7 +661,7 @@ If you write a controller, make every pass safe to repeat. It will run on stale 
 
 Why is there a ReplicaSet between the Deployment and its pods at all? Because a Deployment has to change versions without stopping the service, and ReplicaSets make that a matter of two counts.
 
-Each ReplicaSet runs one version of the pod template. Its name ends in the **pod-template-hash**, a hash of the template; that's why our ReplicaSet is called `web-95c78cc8b`. Change the image to `nginx:1.30` and the template's hash changes, so the Deployment controller creates a second ReplicaSet, `web-7c477f6fd8`, and moves replicas from the old one to the new one. Two settings bound how fast. `maxSurge` (default 25%, rounded up) is how many extra pods may exist during the change, and `maxUnavailable` (default 25%, rounded down) is how many fewer than the target may be ready. For 3 replicas that's 0.75 rounded up to 1 extra pod, and 0.75 rounded down to 0 missing ones: the Deployment adds one new pod, waits until it's ready, removes one old pod, and repeats.
+Each ReplicaSet runs one version of the pod template, and its name ends in the **pod-template-hash**, a hash of the template (hence `web-95c78cc8b`). Change the image to `nginx:1.30` and the hash changes, so the Deployment controller creates a second ReplicaSet, `web-7c477f6fd8`, and moves replicas across. Two settings bound how fast. `maxSurge` (default 25%, rounded up) is how many extra pods may exist during the change, and `maxUnavailable` (default 25%, rounded down) is how many fewer than the target may be ready. For 3 replicas that's 1 extra pod and 0 missing ones, so the Deployment adds one new pod, waits until it's ready, removes one old pod, and repeats.
 
 <Scene
   title="Rolling web from nginx:1.29 to nginx:1.30, one pod at a time"
@@ -710,7 +689,7 @@ Each ReplicaSet runs one version of the pod template. Its name ends in the **pod
   ]}
 />
 
-Those steps are the order the Events show on the real cluster: "Scaled up replica set web-7c477f6fd8 from 0 to 1", "Scaled down replica set web-95c78cc8b from 3 to 2", and so on to 3 and 0. No single program runs the rollout as a script. The Deployment controller only ever writes two numbers, and the two ReplicaSet controllers each make their own counts true. If the controller manager restarts halfway, the next pass reads both counts and carries on.
+Those steps are the order the Events show on a real cluster: "Scaled up replica set web-7c477f6fd8 from 0 to 1", "Scaled down replica set web-95c78cc8b from 3 to 2", and so on to 3 and 0. No single program runs the rollout as a script. The Deployment controller only ever writes two numbers, and the two ReplicaSet controllers each make their own counts true. If the controller manager restarts halfway, the next pass reads both counts and carries on.
 
 Both the Deployment controller and you have now written to the same Deployment record within seconds of each other, and the Deployment controller writes its status continually. Something has to stop one writer from silently undoing the other's change.
 
@@ -720,9 +699,9 @@ Both the Deployment controller and you have now written to the same Deployment r
 
 <Sub n="6.1" title="The lost update">
 
-Suppose you fetch the Deployment to change its image, and you have a copy that says `replicas: 3`. While you edit, an autoscaler, a controller that adjusts `replicas` to match load, raises it to 4 because traffic is climbing. You send back your whole copy with the new image, and with `replicas: 3`, because that's what your copy said. If the store accepts it, the autoscaler's change is gone and nobody was told. This is a **lost update**: two read-modify-write sequences overlap, and the second overwrites the first.
+Suppose you fetch the Deployment to change its image, and your copy says `replicas: 3`. While you edit, an autoscaler, a controller that adjusts `replicas` to match load, raises it to 4 because traffic is climbing. You send back your whole copy with the new image, and `replicas: 3` because that's what your copy said. If the store accepts it, the autoscaler's change is gone and nobody was told. This is a **lost update**: two read-modify-write sequences overlap, and the second overwrites the first.
 
-A classic fix would be a lock: take it, read, modify, write, release. A lock held by a client that crashes or pauses blocks everyone else, and in a system of hundreds of independent programs, that's a common occurrence. Kubernetes uses the same approach as Omega, the system it descends from (covered in [chapter 36](/topics/36-compute-abstractions#lineage)), called **optimistic concurrency**: assume conflicts are rare, let everyone read and write freely, and detect the conflict at write time.
+Classically you'd fix this with a lock: take it, read, modify, write, release. But a lock held by a client that crashes or pauses blocks everyone else, and among hundreds of independent programs that probably happens a lot. Kubernetes uses the approach of Omega, the system it descends from ([chapter 36](/topics/36-compute-abstractions#lineage) covers the lineage), called **optimistic concurrency**: assume conflicts are rare, let everyone read and write freely, and detect the conflict at write time.
 
 </Sub>
 
@@ -745,7 +724,7 @@ Section 3's resourceVersion is the detector. When you replace an object, your co
 
 You can cause this yourself. This script saves the Deployment, resourceVersion included, to a file, then changes the replica count behind the file's back, then tries to write the file back with `kubectl replace`, which sends the whole object as a `PUT`.
 
-<TryIt what="Write back a stale copy and get a conflict" lang="shell" toolchain="kind v0.33.0, Kubernetes v1.37.0">
+<TryIt what="Write back a stale copy and get a conflict" lang="shell" toolchain="kind, Kubernetes v1.37">
 ```shell
 kubectl get deploy web -o yaml > stale.yaml      # your copy, resourceVersion included
 grep resourceVersion stale.yaml
@@ -763,17 +742,17 @@ deployment.apps/web scaled
 </Output>
 </TryIt>
 
-That error message is the instruction every client follows: read the latest version, apply your change to it, try again. For a level-triggered controller that costs almost nothing, because it was going to recompute its change from the current state anyway. A conflict just puts the object's name back in the work queue.
+That error message is the instruction every client follows: read the latest version, apply your change to it, try again. For a level-triggered controller that costs almost nothing, since it recomputes its change from the current state anyway. A conflict just puts the object's name back in the work queue.
 
 </Sub>
 
 <Sub n="6.3" title="Patches, and who owns which field">
 
-Most writes don't need to replace the whole object, and avoid most conflicts by not doing so. A **PATCH** sends only the fields to change ("set `replicas` to 4"), and the API server applies it to the current version, so two writers changing different fields don't collide. `kubectl scale` sends a patch, which is why it never conflicted in the experiments.
+Most writes don't need to replace the whole object. A **PATCH** sends only the fields to change ("set `replicas` to 4"), and the API server applies it to the current version, so two writers changing different fields don't collide. `kubectl scale` sends a patch, so it never conflicted in the experiments.
 
-`kubectl apply` goes one step further. By default it reads the live object, compares it with your file and with the last file you applied, and sends a patch for the difference. **Server-side apply** (`kubectl apply --server-side`) moves that work into the API server and records, for every field, which **field manager** last set it: `kubectl`, the autoscaler, a controller. If you apply a file that sets a field another manager owns, the API server reports a conflict naming that manager, and you choose whether to take the field over. Two owners of `replicas` is a real disagreement, and that's the moment to find out about it.
+`kubectl apply` goes a step further: it reads the live object, compares it with your file and the last file you applied, and patches the difference. **Server-side apply** (`kubectl apply --server-side`) moves that work into the API server and records, for every field, which **field manager** last set it. Apply a file that sets a field another manager owns and the API server reports a conflict naming that manager. Two owners of `replicas` is a real disagreement, and that's the moment to find out.
 
-One more split keeps writers apart: **spec** and **status** are written through different URLs. The kubelet and the controllers write status through the `/status` subresource, and users write the spec, so a status update can't overwrite a spec edit or the other way round. Kubernetes' API conventions suggest giving them different permissions too: users can change the spec, and only the responsible controller can change the status.
+Spec and status are also written through different URLs. The kubelet and the controllers write status through the `/status` subresource, and users write the spec, so neither can overwrite the other. Kubernetes' API conventions suggest different permissions too: users change the spec, and only the responsible controller changes the status.
 
 <Callout label="Common mistake" kind="warn">
 Automation that does `kubectl get -o yaml`, edits the file, and later runs `kubectl replace`. Every change made in between, by an autoscaler or by another team, is either lost or turns into a conflict that the script doesn't handle. Use `kubectl patch` or `kubectl apply`, and keep the YAML in version control as the source of truth.
@@ -807,7 +786,7 @@ When the ReplicaSet controller created our pods, it wrote into each one an **own
 
 This experiment prints each object's UID next to its owner's name and UID. Then it deletes the ReplicaSet with `--cascade=orphan`, removing the ReplicaSet and leaving its pods alone, and prints the same columns again.
 
-<TryIt what="Delete the ReplicaSet but keep its pods, and see what the controllers do" lang="shell" toolchain="kind v0.33.0, Kubernetes v1.37.0">
+<TryIt what="Delete the ReplicaSet but keep its pods, and see what the controllers do" lang="shell" toolchain="kind, Kubernetes v1.37">
 ```shell
 cols='KIND:.kind,NAME:.metadata.name,UID:.metadata.uid,OWNER:.metadata.ownerReferences[0].name,OWNER UID:.metadata.ownerReferences[0].uid'
 kubectl get deploy,rs,pods -o custom-columns="$cols"
@@ -833,7 +812,7 @@ Pod          web-95c78cc8b-8cmxk   c431824a-a007-41b0-a609-ffc053857fe0   web-95
 </Output>
 </TryIt>
 
-Three seconds later there's a ReplicaSet with the same name and a different UID, and the same three pods, with the same UIDs, now pointing at the new one. Two level-triggered loops did this without being told. The Deployment controller saw a Deployment with no ReplicaSet for its template and created one; the name came out the same because it's built from the template's hash. The new ReplicaSet's controller looked for pods matching its selector, found three with no owner, **adopted** them by writing itself in as their owner, and counted three of three. No pod was restarted.
+Three seconds later there's a ReplicaSet with the same name and a different UID, and the same three pods, with the same UIDs, now pointing at the new one. Two level-triggered loops did this without being told. First the Deployment controller saw a Deployment with no ReplicaSet for its template and created one, and the name came out the same because it's built from the template's hash. Then the new ReplicaSet's controller looked for pods matching its selector, found three with no owner, **adopted** them by writing itself in as their owner, and counted three of three. No pod was restarted.
 
 UIDs are what make this safe. A name can be reused by a new object, as just happened; a UID can't. An owner reference that matched by name alone would let a new object inherit dependents it never created.
 
@@ -841,7 +820,7 @@ UIDs are what make this safe. A name can be reused by a new object, as just happ
 
 <Sub n="7.2" title="Cascading deletion">
 
-Without `--cascade=orphan`, deleting an owner deletes its dependents, a process called **cascading deletion**, and a controller called the **garbage collector** does the work. It watches every kind of record, keeps a graph of all the owner references, and deletes any object whose owners are all gone. Kubernetes offers three modes, per the [garbage collection docs](https://kubernetes.io/docs/concepts/architecture/garbage-collection/):
+Without `--cascade=orphan`, deleting an owner deletes its dependents. That's **cascading deletion**, and a controller called the **garbage collector** does the work. It watches every kind of record, keeps a graph of all the owner references, and deletes any object whose owners are all gone. There are three modes, per the [garbage collection docs](https://kubernetes.io/docs/concepts/architecture/garbage-collection/):
 
 | Mode | What happens when you delete the Deployment | When to use it |
 |---|---|---|
@@ -855,13 +834,13 @@ Foreground deletion has to keep the owner around after the delete request, and i
 
 <Sub n="7.3" title="Finalizers: a delete that waits">
 
-Some objects stand for something outside the cluster. A Service of type `LoadBalancer` corresponds to a load balancer rented from a cloud provider, and a PersistentVolume to a real disk. If the record vanished the moment you deleted it, the controller responsible would never get the chance to release the real thing, and you'd keep paying for it.
+Some objects stand for something outside the cluster. A Service of type `LoadBalancer` corresponds to a load balancer rented from a cloud provider, and a PersistentVolume to a real disk. If the record vanished the moment you deleted it, the controller responsible would never get to release the real thing, and you'd keep paying for it.
 
-A **finalizer** is a key in the object's `metadata.finalizers` list that says "someone must clean up before this object goes". When you delete an object that has finalizers, the API server doesn't remove it. It sets `metadata.deletionTimestamp` to the time of the request, refuses any new finalizers, and returns. Now the object is **Terminating**. The controller that owns each finalizer sees the deletionTimestamp through its watch, does its cleanup, and removes its key. When the list is empty, the API server deletes the object for real. Foreground deletion uses a built-in finalizer, `foregroundDeletion`, which the garbage collector removes after the dependents are gone.
+A **finalizer** is a key in the object's `metadata.finalizers` list that says "someone must clean up before this object goes". Deleting an object that has finalizers doesn't remove it. The API server sets `metadata.deletionTimestamp`, refuses new finalizers, and returns, and the object is now **Terminating**. Whichever controller owns each finalizer sees the deletionTimestamp through its watch, does its cleanup, and removes its key. When the list is empty, the API server deletes the object for real. Foreground deletion uses a built-in finalizer, `foregroundDeletion`, which the garbage collector removes after the dependents are gone.
 
 This experiment creates a small ConfigMap, adds a made-up finalizer that no controller handles, deletes it without waiting, inspects it, and then plays the part of the missing controller by removing the finalizer with a JSON patch.
 
-<TryIt what="A finalizer holds back a delete until it's removed" lang="shell" toolchain="kind v0.33.0, Kubernetes v1.37.0">
+<TryIt what="A finalizer holds back a delete until it's removed" lang="shell" toolchain="kind, Kubernetes v1.37">
 ```shell
 kubectl create configmap note --from-literal=text="buy milk"
 kubectl patch configmap note -p '{"metadata":{"finalizers":["example.com/archive-first"]}}'
@@ -882,7 +861,7 @@ Error from server (NotFound): configmaps "note" not found
 </Output>
 </TryIt>
 
-`kubectl` reported the ConfigMap deleted, but the next command found it still there, with a deletionTimestamp and the finalizer in place. It would have stayed like that indefinitely. Only when the finalizer was removed did the object disappear.
+`kubectl` reported the ConfigMap deleted, but the next command found it still there, with a deletionTimestamp and the finalizer in place. It would have stayed like that indefinitely, and only removing the finalizer made it disappear.
 
 <Callout label="Common mistake" kind="warn">
 Clearing finalizers by hand to unstick something that's been Terminating for hours. That finalizer was waiting for a cleanup that hasn't happened, often because the controller that does it was uninstalled or can't reach its cloud API. Removing the key makes the record disappear and leaves the load balancer, disk or DNS entry behind, with nothing left in the cluster that knows about it. Find out which controller owns the finalizer and why it's stuck first.
@@ -896,7 +875,7 @@ Back to the moment our three pod records were created. They had no node, and the
 
 <Sub n="8.1" title="Filter, score, bind">
 
-The scheduler is one more program built on the pattern of this chapter. Its informer watches for pods whose `spec.nodeName` is empty and queues them. For each, it runs **Filter** plugins that remove the nodes that can't run the pod, such as nodes without enough unrequested CPU and memory, then **Score** plugins that rate the rest, and it picks the highest total. [Chapter 36](/topics/36-compute-abstractions#pod-placement) takes that process apart in detail; here we only need its first and last steps.
+One more program, the scheduler, is built on this chapter's pattern. Its informer watches for pods whose `spec.nodeName` is empty and queues them. For each, **Filter** plugins remove the nodes that can't run the pod, such as nodes without enough unrequested CPU and memory, **Score** plugins rate the rest, and the highest total wins. [Chapter 36](/topics/36-compute-abstractions#pod-placement) takes that apart in detail, so here we only need the first and last steps.
 
 <Picture
   src="/images/chapters/60-kubernetes-internals/scheduling-framework-extensions.png"
@@ -907,9 +886,9 @@ The scheduler is one more program built on the pattern of this chapter. Its info
   paper
 />
 
-The last step, **Bind**, is an ordinary API write: a `POST` to the pod's `binding` subresource, which sets `spec.nodeName`. That was the second `MODIFIED` event for the new pod in section 4.2, and it's the only thing the scheduler does to a pod. It never contacts a node.
+The last step, **Bind**, is an ordinary API write: a `POST` to the pod's `binding` subresource, which sets `spec.nodeName`. That was the second `MODIFIED` event for the new pod in section 4.2, and it's all the scheduler does to a pod. It never contacts a node.
 
-Reserve, in the picture, is the scheduler's version of section 5.3's problem. Its cache learns about the bind only when the watch event comes back, and in the meantime the next pod must not be placed into the same free space. So the scheduler records the pod as on that node in its own cache straight away ("assumes" it, in the code's word) and drops the assumption when the bind's watch event confirms it, or when the bind fails.
+Reserve, in the picture, is the scheduler's version of section 5.3's problem. Its cache learns about the bind only when the watch event comes back, and meanwhile the next pod mustn't be placed into the same free space. So the scheduler records the pod as on that node in its own cache straight away ("assumes" it, in the code's word) and drops the assumption when the bind's watch event confirms it or the bind fails.
 
 Once the node name is written, the pod record is waiting for exactly one program: the kubelet on that node.
 
@@ -919,9 +898,9 @@ Once the node name is written, the pod record is waiting for exactly one program
 
 <Sub n="9.1" title="Which pods are mine?">
 
-The **kubelet** is the Kubernetes agent on every node, and it's the only part of the system that starts processes. Its informer watches pods with a field selector, `spec.nodeName=kind-worker`, so the API server's watch cache sends it only the pods bound to its own node. It can also run **static pods** from files in a directory on the node; that's how kind and kubeadm start the control plane itself before any API server exists: the `etcd-kind-control-plane` pod from section 3 is one of them.
+The **kubelet** is the Kubernetes agent on every node, and the only part of the system that starts processes. Its informer watches pods with a field selector, `spec.nodeName=kind-worker`, so the API server's watch cache sends it only the pods bound to its own node. It can also run **static pods** from files in a directory on the node. That's how kind and kubeadm start the control plane itself before any API server exists, and the `etcd-kind-control-plane` pod from section 3 is one of them.
 
-For each pod, the kubelet runs a **pod worker**, and each worker is another reconcile loop. It compares what the pod's spec asks for (these containers, this image, this restart policy) with what's running on the node, and acts on the difference: start what's missing, restart what crashed, stop what's no longer wanted. To act, it needs a way to start containers, and Kubernetes doesn't start them itself.
+For each pod the kubelet runs a **pod worker**, which is another reconcile loop. It compares what the pod's spec asks for with what's running on the node, and acts on the difference: start what's missing, restart what crashed, stop what's no longer wanted. To act, it needs a way to start containers, and the kubelet doesn't do that itself.
 
 </Sub>
 
@@ -947,7 +926,7 @@ Starting one of our pods takes four calls, in this order, per [containerd's desc
 
 `crictl` is a command-line client for CRI, so it shows what the kubelet sees. This experiment runs it inside the `kind-worker` node, then lists the node's processes to find the shims, the pause containers and nginx. `cut` trims the long shim command lines.
 
-<TryIt what="Look at our pods through the runtime on kind-worker" lang="shell" toolchain="kind v0.33.0, containerd 2.3.4">
+<TryIt what="Look at our pods through the runtime on kind-worker" lang="shell" toolchain="kind, containerd 2.3">
 ```shell
 docker exec kind-worker crictl pods --label app=web
 docker exec kind-worker crictl ps --name nginx
@@ -975,15 +954,15 @@ c4043c9ba5c3b       8524ce6c9242e       3 minutes ago       Running             
 </Output>
 </TryIt>
 
-The two `web` pods on this node appear as sandboxes, each with one nginx container inside. In the process list, follow the parent IDs (`ppid`): shim 701's `-id` is the sandbox `f131024c4072b`, and its children are a pause process (753) and nginx (833). Shim 716 is the other pod. Those first two shims, with their own pause processes, are the node's networking pod and kube-proxy pod. Every pod is one shim, one pause process, and its containers.
+Both `web` pods on this node show up as sandboxes, each with one nginx container inside. In the process list, follow the parent IDs (`ppid`): shim 701's `-id` is the sandbox `f131024c4072b`, and its children are a pause process (753) and nginx (833). Shim 716 is the other pod. Those first two shims, with their own pause processes, belong to the node's networking pod and kube-proxy pod. Every pod is one shim, one pause process, and its containers.
 
 </Sub>
 
 <Sub n="9.3" title="Noticing what changed: PLEG">
 
-The kubelet also has to notice when a container exits by itself, which no API event will tell it. Early versions of the kubelet asked the runtime about every pod from every pod worker, periodically and concurrently. The [design proposal](https://github.com/kubernetes/design-proposals-archive/blob/main/node/pod-lifecycle-event-generator.md) that replaced it describes what that did: "Periodic, concurrent, large number of requests causes high CPU usage spikes (even when there is no spec/state change), poor performance, and reliability problems due to overwhelmed container runtime."
+A kubelet also has to notice when a container exits by itself, which no API event will tell it. Early kubelets asked the runtime about every pod, from every pod worker, periodically and concurrently. The [design proposal](https://github.com/kubernetes/design-proposals-archive/blob/main/node/pod-lifecycle-event-generator.md) that replaced that describes the result: "Periodic, concurrent, large number of requests causes high CPU usage spikes (even when there is no spec/state change), poor performance, and reliability problems due to overwhelmed container runtime."
 
-The replacement is the **PLEG** (pod lifecycle event generator). One thread asks the runtime for every container on the node, compares the answer with the previous one, and turns each difference into an event such as "container started" or "container died" for the pod concerned, which wakes only that pod's worker.
+What replaced it is the **PLEG** (pod lifecycle event generator). One thread asks the runtime for every container on the node, compares the answer with the last one, and turns each difference into an event like "container died" for the pod concerned, which wakes only that pod's worker.
 
 <Picture
   src="/images/chapters/60-kubernetes-internals/pleg.png"
@@ -994,7 +973,7 @@ The replacement is the **PLEG** (pod lifecycle event generator). One thread asks
   paper
 />
 
-In v1.37 the PLEG relists once a second (`genericPlegRelistPeriod` in [`pkg/kubelet/kubelet.go`](https://github.com/kubernetes/kubernetes/blob/v1.37.0/pkg/kubelet/kubelet.go)), and the kubelet treats it as a health check: if a relist hasn't completed for 3 minutes, the kubelet reports itself unhealthy with the message "pleg was last seen active … ago; threshold is 3m0s", and the node goes NotReady. That usually means the runtime is answering slowly, because of too many containers, a full or slow disk, or a hung shim. An alternative that has the runtime push container events to the kubelet, called Evented PLEG, has been in alpha since v1.26 and is off by default as of v1.37.
+In v1.37 the PLEG relists once a second (`genericPlegRelistPeriod` in [`pkg/kubelet/kubelet.go`](https://github.com/kubernetes/kubernetes/blob/v1.37.0/pkg/kubelet/kubelet.go)), and the kubelet treats it as a health check. If a relist hasn't completed for 3 minutes, the kubelet reports "pleg was last seen active … ago; threshold is 3m0s" and the node goes NotReady. That most likely means the runtime is answering slowly, because of too many containers, a full or slow disk, or a hung shim. An alternative where the runtime pushes container events to the kubelet, Evented PLEG, has been alpha since v1.26 and is off by default as of v1.37.
 
 </Sub>
 
@@ -1002,7 +981,7 @@ In v1.37 the PLEG relists once a second (`genericPlegRelistPeriod` in [`pkg/kube
 
 Whatever the pod worker finds, it writes into the pod's status through the API server: the container states, readiness, the pod's IP. Those were the `ContainerCreating` and `Running` lines in section 4.2, and they're how the ReplicaSet controller and the endpoint controllers learn that a pod is ready.
 
-The kubelet also has to prove the node is alive. It renews a small record called a **Lease**, one per node in the `kube-node-lease` namespace, every 10 seconds (a quarter of its 40-second duration), and sends its full node status only when something changes or every 5 minutes. The **node lifecycle controller** watches those Leases. If a node's Lease goes 50 seconds without renewal (`NodeMonitorGracePeriod`), it marks the node's Ready condition `Unknown` and taints the node `unreachable`. Then the pod tolerations from section 2.2 come into play.
+It also has to prove the node is alive. It renews a small record called a **Lease**, one per node in the `kube-node-lease` namespace, every 10 seconds (a quarter of its 40-second duration), and sends its full node status only when something changes or every 5 minutes. The **node lifecycle controller** watches those Leases. If one goes 50 seconds without renewal (`NodeMonitorGracePeriod`), it marks the node's Ready condition `Unknown` and taints the node `unreachable`. Then the tolerations from section 2.2 come into play.
 
 <Predict
   q="kind-worker loses power. Two web pods were on it. Roughly how long until replacement pods are created on other nodes?"
@@ -1017,7 +996,7 @@ The kubelet also has to prove the node is alive. It renews a small record called
 Nothing tells the control plane the pods are dead; all it sees is Lease renewals stopping. After 50 seconds the node is tainted `unreachable`, and every pod carries the 300-second toleration that admission added in section 2.2, so the pods are left alone for five more minutes in case the node comes back. Only then are they evicted (deleted), and the ReplicaSet controller, seeing 1 of 3, creates two replacements. That's roughly 50 + 300 seconds, close to six minutes, plus scheduling and start-up time.
 </Predict>
 
-Those defaults favour patience, because a node that's slow to report is far more common than a dead one. The node lifecycle controller also limits itself: by default it evicts from at most one node every 10 seconds, slows down when much of a zone is unhealthy, and evicts nothing if every node seems down, since then the control plane's own connection is the likelier fault.
+Those defaults favour patience, because a node that's slow to report is far more common than a dead one. That controller also limits itself: by default it evicts from at most one node every 10 seconds, slows down when much of a zone is unhealthy, and evicts nothing if every node seems down, since then the control plane's own connection is the likelier fault.
 
 Our three pods are running and reporting. Each has its own IP address, and clients need one address that reaches all of them.
 
@@ -1027,19 +1006,19 @@ Our three pods are running and reporting. Each has its own IP address, and clien
 
 <Sub n="10.1" title="An address for every pod: CNI">
 
-Kubernetes requires a particular network shape. In the words of its [networking overview](https://kubernetes.io/docs/concepts/services-networking/), each pod "gets its own unique cluster-wide IP address", and all pods "can communicate with each other directly, without the use of proxies or address translation (NAT)". Kubernetes doesn't build that network itself. It leaves it to a **CNI plugin**.
+Kubernetes requires a particular network shape. By its [networking overview](https://kubernetes.io/docs/concepts/services-networking/), each pod "gets its own unique cluster-wide IP address", and all pods "can communicate with each other directly, without the use of proxies or address translation (NAT)". Kubernetes doesn't build that network. It leaves it to a **CNI plugin**.
 
-**CNI** (Container Network Interface) is a small specification: a plugin is an executable that the container runtime runs with a command, `ADD` or `DEL`, the path of the pod's network namespace, and a JSON configuration. On `ADD`, the plugin creates the pod's network interface inside that namespace, picks an IP address through an **IPAM** (IP address management) plugin, sets up routes, and prints the result. That's the CNI arrow in the containerd picture above, and it happens inside `RunPodSandbox`.
+**CNI** (Container Network Interface) is a small specification: a plugin is an executable the container runtime runs with a command (`ADD` or `DEL`), the path of the pod's network namespace, and a JSON configuration. On `ADD` it creates the pod's network interface inside that namespace, picks an IP address through an **IPAM** (IP address management) plugin, sets up routes, and prints the result. That's the CNI arrow in the containerd picture, and it happens inside `RunPodSandbox`.
 
-kind's network add-on, kindnet, uses two of the standard reference plugins: `ptp` connects each pod to the node with a virtual Ethernet pair, and `host-local` hands out addresses from a range given to each node. Section 10.3's experiment lists them on `kind-worker`. That node's range is `10.244.2.0/24`, so its two pods have the addresses `10.244.2.2` and `10.244.2.3`, while the pod on `kind-worker2` has `10.244.1.2`. Larger clusters use plugins such as Calico or Cilium, which also enforce network policies, but the contract with the runtime is the same.
+kind's network add-on, kindnet, uses two standard reference plugins: `ptp` connects each pod to the node with a virtual Ethernet pair, and `host-local` hands out addresses from a range given to each node. Section 10.3's experiment lists them on `kind-worker`. That node's range is `10.244.2.0/24`, so its two pods have `10.244.2.2` and `10.244.2.3`, while the pod on `kind-worker2` has `10.244.1.2`. Larger clusters use plugins like Calico or Cilium, which also enforce network policies, but the contract with the runtime is the same.
 
 </Sub>
 
 <Sub n="10.2" title="One stable address: Services and EndpointSlices">
 
-Pod addresses don't last. A rolling update like the one in section 5.4 replaces every pod, and every replacement gets a new address. Clients shouldn't have to track that.
+Pod addresses don't last. A rolling update like the one in section 5.4 replaces every pod, and every replacement gets a new address, and clients shouldn't have to track that.
 
-Our Service from `web.yaml` gives them something stable. When it was created, the API server allocated it a **ClusterIP**, a virtual address from a range reserved for Services (`10.96.224.205` in our cluster) that belongs to no machine or interface. Then another controller took over. The **EndpointSlice controller** watches Services and pods, and for each Service writes **EndpointSlice** records listing the addresses of the ready pods that match its selector. That was the `endpointslices` key in etcd in section 3.1, and it's rewritten whenever a pod becomes ready or goes away. CoreDNS, the cluster's DNS server, watches Services too, and answers `web.default.svc.cluster.local` with the ClusterIP.
+Our Service from `web.yaml` gives them something stable. When it was created, the API server allocated it a **ClusterIP**, a virtual address from a range reserved for Services (`10.96.224.205` here) that belongs to no machine or interface. Then another controller took over. The **EndpointSlice controller** watches Services and pods, and for each Service writes **EndpointSlice** records listing the addresses of the ready pods that match its selector. That was the `endpointslices` key in etcd in section 3.1, and it's rewritten whenever a pod becomes ready or goes away. CoreDNS, the cluster's DNS server, watches Services too and answers `web.default.svc.cluster.local` with the ClusterIP.
 
 <Why>Why not just put the three pod addresses in DNS?</Why>
 
@@ -1060,11 +1039,11 @@ Something on each node has to make packets sent to `10.96.224.205:80` arrive at 
   paper
 />
 
-In the default mode those rules are **iptables** rules. iptables is the interface to **netfilter**, the Linux kernel's packet-filtering framework, which runs rules at fixed points on every packet's path ([chapter 10](/topics/10-linux-networking#climbing-the-stack) follows a packet past them). Rules that kube-proxy writes use **DNAT** (destination network address translation): they rewrite the packet's destination address from the ClusterIP to a pod's address, and the kernel's connection tracking remembers the choice so every later packet of the same connection, and the replies, are rewritten the same way.
+In the default mode those rules are **iptables** rules. iptables is the interface to **netfilter**, the Linux kernel's packet-filtering framework, which runs rules at fixed points on every packet's path ([chapter 10](/topics/10-linux-networking#climbing-the-stack) follows a packet past them). kube-proxy's rules use **DNAT** (destination network address translation) to rewrite the packet's destination from the ClusterIP to a pod's address, and the kernel's connection tracking remembers the choice so every later packet of that connection, and the replies, are rewritten the same way.
 
 This experiment lists the CNI files on `kind-worker`, then the Service and its EndpointSlice, then the node's NAT rules that mention `default/web`. `iptables-save -t nat` prints the NAT table, the `grep`s keep the rules that matter, and the `sed` deletes the comment kube-proxy attaches to each rule.
 
-<TryIt what="From a Service to iptables rules on a node" lang="shell" toolchain="kind v0.33.0, Kubernetes v1.37.0, kube-proxy iptables mode">
+<TryIt what="From a Service to iptables rules on a node" lang="shell" toolchain="kind, Kubernetes v1.37, kube-proxy iptables mode">
 ```shell
 docker exec kind-worker sh -c 'ls /etc/cni/net.d /opt/cni/bin'
 kubectl get service web
@@ -1096,13 +1075,13 @@ web-mpv42   IPv4          80      10.244.1.2,10.244.2.3,10.244.2.2   4m20s
 </Output>
 </TryIt>
 
-Read the rules from the middle. A packet heading for the ClusterIP on port 80 matches the `KUBE-SERVICES` rule and jumps to the Service's own chain, `KUBE-SVC-…`. That chain picks a backend with three rules tried in order. Rule one jumps to the pod `10.244.1.2` with probability 1/3. If it didn't, the second jumps to `10.244.2.2` with probability 1/2: half of the remaining 2/3, another third. Otherwise the last rule always jumps to `10.244.2.3`, the final third. Each `KUBE-SEP-…` chain (a service endpoint) does the DNAT to one pod. These are the same three addresses as the EndpointSlice line, and when a pod is replaced, kube-proxy rewrites them.
+Read the rules from the middle. A packet for the ClusterIP on port 80 matches the `KUBE-SERVICES` rule and jumps to the Service's own chain, `KUBE-SVC-…`, which picks a backend with three rules tried in order. Rule one jumps to the pod `10.244.1.2` with probability 1/3. If it didn't, rule two jumps to `10.244.2.2` with probability 1/2, which is half of the remaining 2/3, another third. Otherwise rule three always jumps to `10.244.2.3`, the last third. Each `KUBE-SEP-…` chain (a service endpoint) does the DNAT to one pod. They're the same three addresses as in the EndpointSlice line, and when a pod is replaced, kube-proxy rewrites them.
 
 </Sub>
 
 <Sub n="10.4" title="iptables, nftables, IPVS and eBPF">
 
-Those rules have a cost that grows with the cluster. kube-proxy writes a few rules per Service and a few per endpoint, and every node holds the rules for every Service. The [kube-proxy reference](https://kubernetes.io/docs/reference/networking/virtual-ips/) warns that in clusters with tens of thousands of pods and Services this "means tens of thousands of iptables rules, and kube-proxy may take a long time to update the rules in the kernel when Services (or their EndpointSlices) change." There are four ways to run it, as of the v1.37 docs (October 2026):
+Those rules have a cost that grows with the cluster. kube-proxy writes a few rules per Service and a few per endpoint, and every node holds the rules for every Service. The [kube-proxy reference](https://kubernetes.io/docs/reference/networking/virtual-ips/) warns that with tens of thousands of pods and Services this "means tens of thousands of iptables rules, and kube-proxy may take a long time to update the rules in the kernel when Services (or their EndpointSlices) change." There are four ways to run it, as of the v1.37 docs:
 
 | Mode | How it picks a backend | Status |
 |---|---|---|
@@ -1111,11 +1090,7 @@ Those rules have a cost that grows with the cluster. kube-proxy writes a few rul
 | **IPVS** | The kernel's built-in load balancer, using hash tables | Deprecated since v1.35; to be disabled by default from v1.40 and removed in v1.43 |
 | **eBPF, without kube-proxy** | Programs loaded into the kernel look the Service up in a hash map, at the socket or as the packet arrives | Provided by CNI plugins such as Cilium, which replace kube-proxy entirely |
 
-The last row is where many large clusters have gone. [Chapter 48](/topics/48-ebpf) explains how eBPF programs run safely inside the kernel and why a hash lookup costs the same with ten Services or ten thousand.
-
-<Callout label="Design implication">
-Set kube-proxy's mode explicitly in its configuration. Kubernetes' docs advise it, because the default is expected to change from iptables to nftables in a future release, and a mode that changes during an upgrade changes how every packet to every Service is handled.
-</Callout>
+Many large clusters have gone to that last row. [Chapter 48](/topics/48-ebpf) explains how eBPF programs run safely inside the kernel and why a hash lookup costs the same with ten Services or ten thousand. Whichever you pick, set kube-proxy's mode explicitly in its configuration. The docs advise it, because the default is expected to change from iptables to nftables, and a mode that changes during an upgrade changes how every packet to every Service is handled.
 
 Our web service is now complete: three pods, one address, rules on every node. Everything so far assumed the control plane keeps up with the writes. In a big cluster that assumption is the first to fail.
 
@@ -1125,17 +1100,17 @@ Our web service is now complete: three pods, one address, rules on every node. E
 
 <Sub n="11.1" title="Expensive requests">
 
-Not every request costs the same. Reading one pod is cheap. Listing all 150,000 pods of a large cluster means gathering about half a gigabyte of objects (150,000 × 3.4 KB) and well over a gigabyte once encoded as JSON, roughly 8 KB per pod for our small nginx pods. All of it is held in memory while the response is built and sent, so a few such requests at once can run an API server out of memory.
+Not every request costs the same. Reading one pod is cheap. Listing all 150,000 pods of a large cluster means gathering about half a gigabyte of objects (150,000 × 3.4 KB), and well over a gigabyte as the JSON a client receives, at roughly 8 KB per small nginx pod. All of it sits in memory while the response is built and sent, so a few such requests at once can probably run an API server out of memory.
 
-Lists can be made cheaper. A client can ask for pages with `limit` and a `continue` token, and the API server answers from its watch cache when it can instead of going to etcd. Informers can also start with a **streaming list** (the API server has offered it by default since v1.34): a watch that first sends the current objects one at a time and then a bookmark, so no giant response is ever built. But the cheapest list is the one that never happens, and that depends on watches staying connected.
+Lists can be made cheaper. A client can ask for pages with `limit` and a `continue` token, and the API server answers from its watch cache when it can instead of going to etcd. Informers can also start with a **streaming list** (the default since v1.34): a watch that first sends the current objects one at a time and then a bookmark, so no giant response is ever built. Still, the cheapest list is the one that never happens, and that depends on watches staying connected.
 
 </Sub>
 
 <Sub n="11.2" title="The thundering herd after a restart">
 
-Consider what happens when an API server restarts, say during an upgrade. Every watch connected to it breaks at once: one from each kubelet, several from each kube-proxy, and dozens from the controller manager and scheduler. All of them reconnect. Those whose last resourceVersion is still in the new server's watch cache resume cheaply. Those whose position has fallen out of the window get 410 Gone and list again, all at the same moment. This is a **thundering herd**: many clients waking at once to do expensive work, each making the others slower.
+Consider an API server restarting during an upgrade. Every watch connected to it breaks at once: one from each kubelet, several from each kube-proxy, dozens from the controller manager and scheduler. All of them reconnect. Those whose last resourceVersion is still in the new server's watch cache resume cheaply. Those whose position has fallen out of the window get 410 Gone and list again, all at the same moment. That's a **thundering herd**: many clients waking at once to do expensive work, each making the others slower.
 
-Failures can feed each other in a loop, and the [API Priority and Fairness docs](https://kubernetes.io/docs/concepts/cluster-administration/flow-control/) describe one. The controller manager and scheduler run as several copies, and one copy at a time is the active **leader**, holding a Lease it must keep renewing. If the API server is too slow to answer a renewal, the leader loses its Lease, "failures in leader election cause their controllers to fail and restart, which in turn causes more expensive traffic as the new controllers sync their informers."
+Failures can feed each other, and the [API Priority and Fairness docs](https://kubernetes.io/docs/concepts/cluster-administration/flow-control/) describe one loop. The controller manager and scheduler run as several copies, and one at a time is the active **leader**, holding a Lease it must keep renewing. If the API server is too slow to answer a renewal, the leader loses its Lease, and "failures in leader election cause their controllers to fail and restart, which in turn causes more expensive traffic as the new controllers sync their informers."
 
 <StepSequence
   title="One slow disk becomes a control-plane outage"
@@ -1149,22 +1124,22 @@ Failures can feed each other in a loop, and the [API Priority and Fairness docs]
   ]}
 />
 
-The defences are on both sides of the loop. Clients back off when requests fail and stagger their retries; client-go does this by default. The node lifecycle controller stops evicting when it sees most nodes failing at once, as section 9.4 described. And the API server protects itself by deciding which requests get served first.
+Defences sit on both sides of the loop. Clients back off when requests fail and stagger their retries (client-go does this by default). Eviction stops when most nodes fail at once, as section 9.4 described. And the API server decides which requests get served first.
 
 </Sub>
 
 <Sub n="11.3" title="API Priority and Fairness">
 
-The API server limits how many requests it works on at once: by default 400 reads and 200 writes (`--max-requests-inflight` and `--max-mutating-requests-inflight`), 600 in total. **API Priority and Fairness** (APF), on by default and stable since v1.29, decides how those 600 places, which it calls **seats**, are shared. It works like this:
+An API server limits how many requests it works on at once: by default 400 reads and 200 writes (`--max-requests-inflight` and `--max-mutating-requests-inflight`), 600 in total. **API Priority and Fairness** (APF), on by default and stable since v1.29, decides how those 600 places, which it calls **seats**, are shared. It works like this:
 
 - Each request is matched by a **FlowSchema** to a **priority level**. Each priority level gets its own share of the seats, so a flood at one level can't take seats from another.
-- Within a level, requests are grouped into **flows**, usually one per user or per namespace, and queued. A **fair queuing** algorithm takes turns between flows, so one misbehaving client can't starve the rest of its level. Flows are assigned to queues by **shuffle sharding**: each flow gets a few queues chosen by hashing its name, and joins the shortest, which makes it very unlikely that a light flow shares all its queues with a heavy one.
-- An expensive request takes more than one seat. A list that the server estimates will return many objects takes seats in proportion, and a write occupies extra seats for a while to pay for the watch notifications it causes.
+- Within a level, requests are grouped into **flows**, usually one per user or namespace, and queued. A **fair queuing** algorithm takes turns between flows, so one misbehaving client can't starve the rest of its level. Each flow's requests go to a few queues chosen by hashing its name (**shuffle sharding**), which makes it very unlikely that a light flow shares all its queues with a heavy one.
+- An expensive request takes more than one seat. A list the server expects to return many objects takes seats in proportion, and a write holds extra seats for a while to pay for the watch notifications it causes.
 - When a level's queues are full, new requests are rejected with **HTTP 429 Too Many Requests**, and well-behaved clients back off and retry.
 
 This experiment shows the default levels, the number of seats each one gets, and which FlowSchema sends which requests where. Seat numbers come from the API server's own metrics, which `kubectl get --raw /metrics` fetches.
 
-<TryIt what="The API server's priority levels and how its seats are shared" lang="shell" toolchain="kind v0.33.0, Kubernetes v1.37.0">
+<TryIt what="The API server's priority levels and how its seats are shared" lang="shell" toolchain="kind, Kubernetes v1.37">
 ```shell
 kubectl get prioritylevelconfigurations
 kubectl get --raw /metrics | grep '^apiserver_flowcontrol_nominal_limit_seats'
@@ -1205,7 +1180,7 @@ system-nodes                   system            500
 </Output>
 </TryIt>
 
-Shares of the limited levels add up to 245 (5 + 20 + 10 + 40 + 30 + 40 + 100), and each level gets that fraction of the 600 seats, rounded up. `workload-low`, with 100 of the 245 shares, gets 600 × 100 ÷ 245 ≈ 245 seats, and `leader-election`, with 10, gets roughly 25. Read down the FlowSchemas, lowest precedence number first, to see where our story's programs land. Leader election (which section 11.2 showed was dangerous to lose) has its own level, so it never waits behind anything else. Kubelets' heartbeats go to `node-high`. The controller manager and scheduler go to `workload-high`. Controllers you install in pods use service accounts and land in `workload-low`, and `kubectl` from an ordinary user lands in `global-default`. `exempt` requests, from cluster administrators and health probes, bypass the limits entirely, so an administrator can still act during an overload.
+Shares of the limited levels add up to 245 (5 + 20 + 10 + 40 + 30 + 40 + 100), and each level gets that fraction of the 600 seats, rounded up. `workload-low`, with 100 shares, gets 600 × 100 ÷ 245 ≈ 245 seats, and `leader-election`, with 10, roughly 25. Read down the FlowSchemas, lowest precedence number first, to see where our story's programs land. Leader election, which section 11.2 showed is dangerous to lose, has its own level, so it never waits behind anything else. Kubelet heartbeats go to `node-high`, and the controller manager and scheduler to `workload-high`. Controllers you install in pods use service accounts and land in `workload-low`, and an ordinary user's `kubectl` lands in `global-default`. `exempt` requests, from cluster administrators and health probes, bypass the limits entirely, so an administrator can still act during an overload.
 
 Levels can lend unused seats to busy ones and borrow them back, within limits each level sets, so a quiet cluster doesn't waste capacity.
 
@@ -1213,11 +1188,9 @@ Levels can lend unused seats to busy ones and borrow them back, within limits ea
 
 <Sub n="11.4" title="When etcd is the bottleneck">
 
-Behind every write, etcd must agree with its peers and flush the entry to disk before answering, so its speed is set by disk flush latency and the round trip between members. A disk shared with noisy neighbours, a slow cloud volume, or CPU starvation that delays Raft heartbeats all show up as slow API writes; [chapter 27](/topics/27-consensus#operating) lists the etcd metrics for each. For the size limit from section 3.3, the Kubernetes guide for large clusters suggests keeping Event objects, which are numerous, short-lived and constantly written, in a separate etcd cluster of their own.
+Behind every write, etcd must agree with its peers and flush the entry to disk before answering, so its speed is set by disk flush latency and the round trip between members. A shared disk, a slow cloud volume, or CPU starvation that delays Raft heartbeats all show up as slow API writes ([chapter 27](/topics/27-consensus#operating) lists the etcd metrics for each). For the size limit from section 3.3, the Kubernetes guide for large clusters suggests keeping Event objects, which are numerous, short-lived and constantly written, in a separate etcd cluster of their own.
 
-<Callout label="Design implication">
 Everything that watches the API server multiplies the cost of every write. One pod status change is stored once but sent to every informer watching pods: the controller manager, the scheduler, the kubelet on that node, kube-proxy everywhere if the pod is behind a Service, and every installed operator. Before adding a controller that watches all pods in a large cluster, count the watchers already there.
-</Callout>
 
 </Sub>
 
@@ -1225,7 +1198,7 @@ Everything that watches the API server multiplies the cost of every write. One p
 
 <Sub n="12.1" title="The supported envelope">
 
-The Kubernetes documentation states the size it's designed for. As of the v1.37 docs ([Considerations for large clusters](https://kubernetes.io/docs/setup/best-practices/cluster-large/), October 2026), a cluster should meet all of these at once:
+Kubernetes documents the size it's designed for. As of the v1.37 docs ([Considerations for large clusters](https://kubernetes.io/docs/setup/best-practices/cluster-large/), October 2026), a cluster should meet all of these at once:
 
 | Limit | Value |
 |---|---|
@@ -1234,13 +1207,13 @@ The Kubernetes documentation states the size it's designed for. As of the v1.37 
 | Pods in total | at most 150,000 |
 | Containers in total | at most 300,000 |
 
-These aren't hard limits that the code enforces. They're the envelope that Kubernetes' scalability group tests against, measured by service-level objectives such as these, from the [SIG Scalability SLO list](https://github.com/kubernetes/community/blob/main/sig-scalability/slos/slos.md): 99% of writes to single objects finish within 1 second; 99% of reads of one object within 1 second, and of lists within 30 seconds; and 99% of stateless pods are started and observed running within 5 seconds of creation, not counting image pulls. Clusters beyond the envelope exist, but they rely on tuning, and the SLOs are no longer promised.
+These aren't hard limits the code enforces. They're the envelope Kubernetes' scalability group tests against, using service-level objectives from the [SIG Scalability SLO list](https://github.com/kubernetes/community/blob/main/sig-scalability/slos/slos.md): 99% of writes to single objects finish within 1 second, 99% of reads of one object within 1 second and of lists within 30 seconds, and 99% of stateless pods are started and observed running within 5 seconds of creation, not counting image pulls. Clusters beyond the envelope exist, but they rely on tuning, and the SLOs are no longer promised.
 
 </Sub>
 
 <Sub n="12.2" title="Working out the load">
 
-This chapter's numbers are enough to see why the limits sit where they do. Node heartbeats alone, at one Lease renewal per node every 10 seconds, are a steady stream of writes. Pod records, at about 3.4 KB each for a small pod (section 3.1), are a significant share of etcd's suggested maximum, before counting the old revisions that each status update leaves behind until the next compaction.
+This chapter's numbers show why the limits sit where they do. Node heartbeats alone, at one Lease renewal per node every 10 seconds, are a steady stream of writes. Pod records at about 3.4 KB each take a real share of etcd's suggested maximum, before counting the old revisions each status update leaves behind until the next compaction.
 
 <Estimate
   rows={[
@@ -1252,11 +1225,9 @@ This chapter's numbers are enough to see why the limits sit where they do. Node 
   result={{ label: "steady load per second, and the size of one careless request", value: "500 writes/s · 1.2 GB" }}
 />
 
-Real pods are probably larger than our minimal nginx pod, with environment variables, volumes and sidecar containers, so treat the last three lines as lower bounds. Steady load like this is manageable. What breaks big clusters is bursts: a relist storm after a restart, an operator that lists every pod every minute, a rollout that rewrites thousands of pods at once.
+Real pods are probably larger than our minimal nginx pod, with environment variables, volumes and sidecar containers, so treat the last three lines as lower bounds. Steady load like this is probably manageable. Bursts are what break big clusters: a relist storm after a restart, an operator that lists every pod every minute, a rollout that rewrites thousands of pods at once.
 
-<Callout label="Design implication">
-Many organisations run many clusters of a few hundred nodes each, instead of one at the limit. Each cluster's control plane, etcd and blast radius stay small, and a bad controller or a full etcd takes down one cluster, not the company. Its price is tooling to manage many clusters and to spread workloads across them.
-</Callout>
+Plenty of organisations probably run several clusters of a few hundred nodes each instead of one at the limit. Each cluster's control plane, etcd and blast radius stay small, and a bad controller or a full etcd takes down one cluster, not the company. Its price is tooling to manage many clusters and to spread workloads across them.
 
 </Sub>
 
@@ -1296,32 +1267,7 @@ kubectl get --raw /metrics | grep -E 'apiserver_flowcontrol_(rejected_requests_t
 
 </Sub>
 
-<Sub n="13.2" title="Rules that hold up">
-
-1. **Describe the end state, and let controllers find the steps.** Apply manifests; don't script sequences of imperative commands.
-2. **Write controllers that compare levels.** Recompute what's missing from the current state on every pass, and make every pass safe to repeat.
-3. **Use patch or apply, never replace a stale copy.** Let resourceVersion conflicts tell you about the other writer.
-4. **Don't strip finalizers to unstick a delete** until you know which controller owns them and why it hasn't finished.
-5. **Keep etcd small.** No large blobs in ConfigMaps, Secrets or custom objects; consider a separate etcd for Events in big clusters.
-6. **Watch, don't poll; page your lists.** A controller that lists everything on a timer is a load test you didn't schedule.
-7. **Pin kube-proxy's mode** in its configuration so an upgrade can't change it.
-
-</Sub>
-
-<Sub n="13.3" title="What you trade for what">
-
-| You get | You pay | When the bill arrives |
-|---|---|---|
-| Self-healing from level-triggered controllers | Changes take effect in several steps, seconds apart | When you expect `kubectl apply` returning to mean "running" |
-| One API server enforcing every rule | Every component depends on it and on etcd | During a control-plane outage, when nothing can change |
-| Watches instead of polling | Long-lived connections that all break together | After an API server restart, as a relist storm |
-| Optimistic concurrency, no locks | Writers must handle 409 and retry | In scripts that replace whole objects |
-| Finalizers for safe cleanup | Objects can be stuck Terminating | When the controller behind a finalizer is gone |
-| A five-minute grace before evicting pods from a lost node | Slow failover for dead nodes | When a node dies and its pods take six minutes to come back |
-
-</Sub>
-
-<Sub n="13.4" title="Symptom, cause, fix">
+<Sub n="13.2" title="Symptom, cause, fix">
 
 | Symptom | Likely cause | Fix |
 |---|---|---|
@@ -1341,16 +1287,11 @@ kubectl get --raw /metrics | grep -E 'apiserver_flowcontrol_(rejected_requests_t
 <SectionHeading n="14" id="summary">Summary</SectionHeading>
 
 1. **`kubectl apply` writes one record and exits.** Everything after that is separate programs each noticing a change and writing another record: Deployment, ReplicaSet, pods, a node name, container status.
-2. **Every read and write passes through the API server**, which authenticates, authorizes, admits, validates and defaults it. Nothing else talks to etcd.
-3. **etcd stamps every write with a cluster-wide revision**, and that number is each record's resourceVersion. It keeps old versions until compaction, and stops accepting writes past its space quota (2 GiB by default, 8 GiB suggested maximum).
-4. **Programs learn about changes by watching from a resourceVersion.** A list gives the state at revision *n*, a watch streams every change after it, and a watch that falls too far behind gets 410 Gone and lists again.
-5. **Informers keep a local cache and feed a work queue of names**, so reads are local, and many events for one object become one piece of work.
-6. **Controllers compare levels, not edges.** They recompute what's missing from the whole current state, which survives missed events, restarts and merged changes; expectations stop a stale cache from causing duplicates.
-7. **resourceVersion turns every update into a compare-and-swap.** A stale write gets 409 Conflict; patches and server-side apply avoid most conflicts and name the field's owner.
-8. **Owner references by UID drive garbage collection**, and finalizers let a delete wait until a controller has cleaned up what the object stood for.
-9. **The kubelet reconciles pods on its node through CRI**: a sandbox with a pause container and a CNI address, then image pull and containers under a per-pod shim. The PLEG notices changes by relisting every second, and Lease renewals every 10 seconds prove the node is alive.
-10. **A Service is a virtual IP that kube-proxy turns into rules on every node**, choosing a backend per connection; iptables chains grow with the cluster, and nftables or eBPF scale further.
-11. **The control plane fails by overload first**, through expensive lists and relist storms; API Priority and Fairness shares 600 seats among priority levels so heartbeats and leader election still get through, within a tested envelope of 5,000 nodes and 150,000 pods.
+2. **Every read and write passes through the API server**, which authenticates, authorizes, admits, validates and defaults it, and nothing else talks to etcd. etcd stamps each write with a cluster-wide revision, which is the record's resourceVersion.
+3. **Programs learn about changes by watching from a resourceVersion.** Informers keep a local cache and feed a queue of names, and a watch that falls too far behind gets 410 Gone and lists again.
+4. **Controllers compare levels, not edges**, so missed events and restarts don't matter. Expectations cover a stale cache, and a stale write gets 409 Conflict.
+5. **Owner references drive garbage collection and finalizers hold a delete until cleanup is done.** The kubelet turns a pod record into processes through CRI, Leases prove a node is alive, and a Service is a virtual IP that kube-proxy turns into rules on every node.
+6. **The control plane fails by overload first**, through expensive lists and relist storms. API Priority and Fairness keeps heartbeats and leader election alive, within a tested envelope of 5,000 nodes and 150,000 pods.
 
 <SectionHeading n="15" id="build">Build this</SectionHeading>
 
@@ -1364,15 +1305,15 @@ kubectl get --raw /metrics | grep -E 'apiserver_flowcontrol_(rejected_requests_t
 <SectionHeading n="16" id="interview">Interview questions</SectionHeading>
 
 <QA level="beginner" q="What happens between kubectl apply and a running pod?">
-`kubectl` sends the Deployment to the API server, which authenticates, authorizes, admits and validates it and stores it in etcd. Then a chain of watchers takes over. The Deployment controller creates a ReplicaSet; the ReplicaSet controller creates the pod records; the scheduler picks a node for each pod and writes it into the record; the kubelet on that node sees a pod assigned to it and asks the container runtime, through CRI, to create a sandbox with a network address from the CNI plugin, pull the image, and start the containers. The kubelet then writes the pod's status back.
+`kubectl` sends the Deployment to the API server, which authenticates, authorizes, admits and validates it and stores it in etcd. A chain of watchers takes over. The Deployment controller creates a ReplicaSet, the ReplicaSet controller creates the pod records, the scheduler writes a node into each, and the kubelet on that node asks the container runtime, through CRI, to create a sandbox with an address from the CNI plugin, pull the image and start the containers. Finally the kubelet writes the pod's status back.
 
-None of these programs calls another. Each one watches records through the API server and writes records back, so the pod exists because each of them independently noticed a gap between what was wanted and what existed.
+None of these programs calls another. Each watches records and writes records, so the pod exists because each of them independently noticed a gap between what was wanted and what existed.
 </QA>
 
 <QA level="intermediate" q="What does level-triggered mean for a Kubernetes controller, and why does it matter?">
 A level-triggered controller uses an event only as a reason to look. It compares the whole desired state, such as `replicas: 3`, with the whole observed state, the pods it can find, and acts on the difference. An edge-triggered one acts on what the event says changed, such as "a pod was deleted, create one".
 
-Events get lost: the controller restarts, a watch expires and is replaced by a fresh list from which deleted objects are missing, or several updates arrive as one. An edge-triggered controller then drifts from the goal forever. A level-triggered one is correct after its next pass. It still has to cope with its own cache lagging behind its writes, which the ReplicaSet controller does with expectations, and since 1.36 by waiting until its cache has reached the resourceVersion of its last write.
+Events get lost: the controller restarts, a watch expires and a fresh list lacks the deleted objects, or several updates arrive as one. An edge-triggered controller then drifts from the goal forever, and a level-triggered one is right after its next pass. It still has to cope with its own cache lagging behind its writes, which the ReplicaSet controller does with expectations and, since 1.36, by waiting until its cache has reached the resourceVersion of its last write.
 </QA>
 
 <QA level="intermediate" q="Two processes update the same Deployment at the same time. What stops one from losing the other's change?">
@@ -1382,15 +1323,15 @@ Patches reduce conflicts by changing only named fields, and server-side apply re
 </QA>
 
 <QA level="deep" q="An object has been stuck in Terminating for an hour. Walk through what's going on.">
-Deleting an object that has finalizers doesn't remove it. The API server sets `deletionTimestamp` and waits until every key in `metadata.finalizers` has been removed by the controller responsible for it, after that controller finishes its cleanup. Stuck in Terminating means at least one finalizer is still there.
+Deleting an object that has finalizers doesn't remove it. The API server sets `deletionTimestamp` and waits until the controller responsible for each key in `metadata.finalizers` has finished its cleanup and removed it. Stuck means at least one finalizer is still there.
 
-Look at the finalizers and work out who owns each one. Common causes: the controller was uninstalled; it's crashing; it can't reach an external system, such as a cloud API to delete a load balancer; or, with foreground deletion, a dependent with `blockOwnerDeletion` is itself stuck. Fix the controller and let it finish. Removing the finalizer by hand makes the record go away but leaves whatever it represented, the disk or the load balancer, behind with nothing tracking it.
+Look at the finalizers and work out who owns each. Common causes: the controller was uninstalled, it's crashing, it can't reach an external system such as a cloud API that deletes a load balancer, or, with foreground deletion, a dependent with `blockOwnerDeletion` is itself stuck. Fix the controller and let it finish. Removing the finalizer by hand makes the record go away but leaves the disk or load balancer behind with nothing tracking it.
 </QA>
 
 <QA level="deep" q="Your 3,000-node cluster's API servers fall over every time one of them restarts. Why, and what do you do?">
-A restart breaks every watch connected to that server at once. Clients reconnect together, and those whose last resourceVersion has fallen out of the new server's watch cache get 410 Gone and relist. Full lists are the most expensive requests the server handles, so a few thousand at once exhaust memory and push latency up. Slow responses then make leader-election Lease renewals time out, controllers restart and relist again, and kubelet Lease renewals arrive late enough for nodes to be marked unreachable, which adds more writes.
+A restart breaks every watch connected to that server at once. Clients reconnect together, and those whose last resourceVersion has fallen out of the new server's watch cache get 410 Gone and relist. Full lists are the most expensive requests the server handles, so a few thousand at once can exhaust memory and push latency up. Slow responses make leader-election Lease renewals time out, controllers restart and relist again, and kubelet Lease renewals arrive late enough for nodes to be marked unreachable, which adds more writes.
 
-Mitigations: make sure clients use watch bookmarks and streaming lists, so they resume instead of relisting; check API Priority and Fairness so leader election and node heartbeats have protected seats, and give heavy controllers their own priority level; find any client that lists without paging or polls; roll API servers one at a time with time to warm their caches; and keep etcd on fast dedicated disks. If the cluster's needs keep growing, split it into several smaller clusters.
+Mitigations: make sure clients use watch bookmarks and streaming lists so they resume instead of relisting; check that API Priority and Fairness gives leader election and node heartbeats protected seats, and give heavy controllers their own priority level; find any client that lists without paging or polls; roll API servers one at a time with time to warm their caches; keep etcd on fast dedicated disks. If needs keep growing, split into several smaller clusters.
 </QA>
 
 <SectionHeading n="17" id="resources">Go deeper</SectionHeading>

@@ -59,7 +59,7 @@ export const ROUTES: Route[] = [
             { id: "time-your-cpu", label: "§01 How fast is one core?" },
             { id: "pipeline", label: "§02 The pipeline" },
             { id: "branch-prediction", label: "§03 Branch prediction" },
-            { id: "benchmark-traps", label: "§05 Benchmark traps" },
+            { id: "ilp", label: "§04 Independent work" },
           ] },
           { slug: "02-memory-hierarchy", parts: [
             { id: "time-a-load", label: "§01 Timing the loop" },

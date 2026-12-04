@@ -1,26 +1,28 @@
 ---
 title: PostgreSQL Deep Dive
-dek: "Follow one bank-account row through Postgres: why an UPDATE writes a new copy of it instead of changing it, who gets to see which copy, what vacuum has to clean up, why a 32-bit counter can stop the whole database, where big values go, and how the write-ahead log makes a commit survive a crash and feeds a replica."
-readingTime: "~46 min"
+dek: "In July 2015 Sentry went down for most of a working day because its Postgres database ran out of transaction numbers. To see how a counter can stop a database, follow one bank-account row: why an UPDATE writes a new copy of it, who sees which copy, what vacuum cleans up, where big values go, and how the write-ahead log makes a commit survive a crash and feeds a replica."
+readingTime: "~40 min"
 level: "Intermediate"
 versions: "PostgreSQL 16.15 · source refs at tag REL_16_15"
 prereqs: "a terminal and Docker; chapter 08 (fsync) helps"
-updated: "2026-10-02"
+updated: "2026-12-04"
 ---
 
-Your database has a table of bank accounts, and one row says that account 1 holds a balance of 100. A purchase takes 10, so you run `UPDATE acct SET balance = 90 WHERE id = 1`. It's natural to picture Postgres finding the row in its file on disk and changing the 100 to a 90, the way you'd rub out a pencilled number and write the new one in its place.
+On Monday, July 20, 2015, Sentry went down for most of the US working day. Nobody had dropped a table and no disk had failed. Their Postgres database had used up its transaction numbers, and when that happens Postgres stops accepting writes on purpose, because carrying on would make old data look new. The vacuum that could have prevented it was running but hadn't finished, and in the end the team truncated one huge table, a mapping of events to rollups they could afford to lose, and the system came back five minutes later.
 
-Postgres never does that. It leaves the 100 where it is, marks it as replaced, and writes a brand-new row that says 90 somewhere else. Update the balance once more and the file holds three rows for the one account, although a query only ever shows you one of them. An accountant keeps a ledger in ink the same way: a changed figure gets a line through it and a new line below, and every so often a clerk cuts out the lines nobody can still need.
+Why would a database count transactions at all, and what has a counter got to do with cleaning up? Take one row. A table of bank accounts says account 1 holds a balance of 100, and a purchase takes 10, so you run `UPDATE acct SET balance = 90 WHERE id = 1`. You'd expect Postgres to find the row in its file and change the 100 to a 90.
 
-That one habit explains most of what's odd about Postgres: why tables grow when you update them, why a background job called `VACUUM` has to exist, why a counter can stop your whole database, and why a replica is made by copying a log. This chapter follows account 1 through all of it, asking one question: when I update a row, what does Postgres do with it on disk, and what does that cost me? We'll start with the page the row lives on, watch three versions of it appear, and then follow the consequences one at a time.
+It doesn't. It leaves the 100 where it is, marks it as replaced, and writes a brand-new row that says 90 somewhere else. Update the balance once more and the file holds three rows for the one account, though a query only ever shows you one. That habit explains most of what's odd about Postgres: why tables grow when you update them, why a background job called `VACUUM` has to exist, why a counter can stop everything, and why a replica is made by copying a log.
+
+This chapter follows account 1 through all of it, asking one question: when I update a row, what does Postgres do with it on disk, and what does that cost me? We'll start with the page the row lives on, watch three versions of it appear, and take the consequences one at a time.
 
 <SectionHeading n="01" id="where-a-row-lives">Where a row lives</SectionHeading>
 
 <Sub n="1.1" title="A table is a file of pages">
 
-Before we can watch account 1 change, we need to know where it sits. Postgres keeps a table in a file and cuts the file into fixed-size chunks of 8 KB. Each chunk is a **page**, and Postgres reads and writes the file one page at a time. (These are Postgres's own pages. They aren't the 4 KB or 16 KB memory pages of chapters 04 and 08, and the 8 KB size is fixed when Postgres is compiled, in a setting called `BLCKSZ`.) New rows go on whichever page has room, in no particular order, so a table laid out like this is called a **heap**: an unordered pile of rows. Anything that needs sorted order, such as finding account 1 quickly by its id, uses a separate structure that points into the heap, and section 4 comes to it.
+Before we can watch account 1 change, we need to know where it sits. Postgres keeps a table in a file and cuts the file into fixed 8 KB chunks. Each chunk is a **page**, and Postgres reads and writes the file one page at a time. (They aren't the memory pages of chapter 04. The 8 KB is fixed when Postgres is compiled, in a setting called `BLCKSZ`.) New rows go on whichever page has room, in no particular order, so a table laid out like this is called a **heap**. Anything that needs sorted order, like finding account 1 quickly by its id, uses a separate structure that points into the heap, and section 4 gets to it.
 
-Inside a page, a row needs somewhere to go and a way to be found again. Every page has the same layout. At the front is a small page header of bookkeeping, then an array of **line pointers**, then free space, and then the rows themselves, which fill the page from the back. Postgres calls the stored bytes of one row a **tuple**. This chapter also says *row version* for the same thing, for a reason the next section makes obvious. A line pointer is a 4-byte entry that records where one tuple starts, how long it is, and what state it's in.
+Every page has the same layout. A small page header of bookkeeping comes first, then an array of **line pointers**, then free space, and then the rows themselves, which fill the page from the back. A line pointer is a 4-byte entry saying where one row starts, how long it is, and what state it's in. Postgres calls the stored bytes of one row a **tuple**. This chapter also says *row version* for the same thing, and the next section shows why.
 
 <Picture
   src="/images/chapters/21-postgres/postgres-page-layout.svg"
@@ -31,16 +33,9 @@ Inside a page, a row needs somewhere to go and a way to be found again. Every pa
   paper
 />
 
-| Part | Where it sits | What it holds |
-|---|---|---|
-| **Page header** | First 24 bytes | Bookkeeping: where the free space starts and ends, some flags, and the position in the write-ahead log (section 8) of the last change to the page |
-| **Line pointers** | Growing forward from the header | 4 bytes each: offset, length and a 2-bit state for one tuple |
-| **Free space** | The gap in the middle | Room for more line pointers and tuples |
-| **Tuples** | Growing backward from the end | The row versions themselves |
+In the 24-byte page header, two numbers called `lower` and `upper` mark the ends of the free space, and they move toward each other as the page fills. Every line pointer adds 4 to `lower`, so a page with two tuples has `lower = 32`.
 
-Two numbers in the page header, `lower` and `upper`, mark the two ends of the free space. `lower` is where the line pointers stop and `upper` is where the tuples start, and they move toward each other as the page fills. Every line pointer adds 4 to `lower`, so a page holding two tuples has `lower = 32`: 24 bytes of header plus two 4-byte pointers.
-
-Here is the line pointer in Postgres's source. Its three fields add up to 32 bits, which is the 4 bytes, and the two bits of `lp_flags` hold one of four states. `LP_NORMAL` means the pointer leads to a tuple and `LP_UNUSED` means the slot is free. `LP_DEAD` and `LP_REDIRECT` will matter in sections 4 and 5.
+Here's the line pointer in Postgres's source. Its three fields add up to 32 bits, or 4 bytes, and the two bits of `lp_flags` hold one of four states. `LP_NORMAL` means the pointer leads to a tuple and `LP_UNUSED` means the slot is free. `LP_DEAD` and `LP_REDIRECT` matter in sections 4 and 5.
 
 <SourceRead
   file="src/include/storage/itemid.h"
@@ -71,9 +66,9 @@ A row's address is the pair (page number, line pointer number), called its **cti
 
 <Why>Why the extra step through a line pointer?</Why>
 
-Because the address has to stay valid when the tuple moves. The lookup structures we'll meet in section 4, called indexes, store ctids. If the address were the tuple's byte offset, moving a tuple inside its page, to close a gap, would mean finding and fixing every index entry that points at it. With a line pointer in between, Postgres compacts the tuple to a new offset inside the page, changes the one offset in the line pointer, and `(0,1)` still leads to the same row.
+Because the address has to stay valid when the tuple moves. Section 4's lookup structures, called indexes, store ctids. If the address were the tuple's byte offset, then moving a tuple inside its page to close a gap would mean finding and fixing every index entry that points at it. With a line pointer in between, Postgres moves the tuple, changes the one offset in the line pointer, and `(0,1)` still leads to the same row.
 
-So account 1 sits at `(0,1)` with a balance of 100. Next we change the balance and watch what happens to that address.
+So account 1 sits at `(0,1)` with a balance of 100. Now we change the balance and watch what happens to that address.
 
 </Sub>
 
@@ -81,13 +76,13 @@ So account 1 sits at `(0,1)` with a balance of 100. Next we change the balance a
 
 <Sub n="2.1" title="Three updates, three addresses">
 
-You need Docker for this one. `docker run` starts a throwaway Postgres 16 in a container called `pgdemo`: `-d` runs it in the background and `-e POSTGRES_PASSWORD=x` sets the password the image insists on. `docker exec` then opens `psql`, Postgres's command-line client, inside that container as the user `postgres`, and `-it` connects it to your terminal.
+You need Docker for this one. `docker run` starts a throwaway Postgres 16 in a container called `pgdemo` (`-d` runs it in the background, `-e POSTGRES_PASSWORD=x` sets the password the image insists on), and `docker exec` opens `psql`, Postgres's command-line client, inside it.
 
-Postgres lets any query ask for a few hidden columns. We'll use three. `ctid` is the address we just met. `xmin` and `xmax` need one new idea: a **transaction** is a group of statements that take effect together or not at all. It ends with a *commit*, which makes its changes permanent, or an abort, which undoes them, and every statement outside an explicit `BEGIN` is a transaction of its own. Postgres numbers each transaction that changes data, counting upward. `xmin` is the number of the transaction that created this version of the row, and `xmax` is the number of the transaction that replaced or deleted it, with 0 meaning nobody has.
+Postgres lets any query ask for a few hidden columns, and we'll use three. `ctid` is the address we just met. `xmin` and `xmax` need one new idea. A **transaction** is a group of statements that take effect together or not at all. It ends with a *commit*, which makes its changes permanent, or an abort, which undoes them, and every statement outside an explicit `BEGIN` is a transaction of its own. Postgres numbers each transaction that changes data, counting upward. `xmin` is the number of the transaction that created this version of the row, and `xmax` is the number of the one that replaced or deleted it, with 0 meaning nobody has.
 
-We create the table, insert account 1 with a balance of 100, and update the balance to 90 and then to 80, printing the row each time. Last, we use `pageinspect`, an extension that shows the raw contents of a page. `get_raw_page('acct', 0)` fetches page 0 of the table's file, and `heap_page_items` lists every slot on it, with `lp` as the slot number and `t_xmin`, `t_xmax` and `t_ctid` as the same bookkeeping fields stored in each tuple. `t_ctid` is the tuple's own record of its address, or of the newer version that replaced it.
+We create the table, insert account 1, and update it to 90 and then to 80, printing the row each time. Last, we use `pageinspect`, an extension that shows the raw contents of a page: `get_raw_page('acct', 0)` fetches page 0 of the table's file, and `heap_page_items` lists every slot on it, with `lp` as the slot number. `t_ctid` is the tuple's own record of its address, or of the newer version that replaced it.
 
-<TryIt what="Update one row twice and look at its physical location and transaction ids each time, then read the page" lang="sql" toolchain="PostgreSQL 16.15 (postgres:16-alpine) on linuxkit 6.10.14 aarch64, pageinspect extension">
+<TryIt what="Update one row twice and look at its physical location and transaction ids each time, then read the page" lang="sql" toolchain="PostgreSQL 16.15 (postgres:16-alpine), pageinspect extension">
 ```shell
 docker run -d --name pgdemo -e POSTGRES_PASSWORD=x postgres:16-alpine
 docker exec -it pgdemo psql -U postgres        # then paste the SQL below
@@ -127,15 +122,15 @@ SELECT lp, t_xmin, t_xmax, t_ctid FROM heap_page_items(get_raw_page('acct', 0));
 </Output>
 </TryIt>
 
-Read the first three tables top to bottom. The table holds one row, and every `UPDATE` gave it a new address: `(0,1)`, then `(0,2)`, then `(0,3)`. Its `xmin` went 732, 733, 734, so three different transactions wrote the three versions: the `INSERT` and the two `UPDATE`s.
+Read the first three tables top to bottom. There's one row, and every `UPDATE` gave it a new address: `(0,1)`, then `(0,2)`, then `(0,3)`. Its `xmin` went 732, 733, 734, so three different transactions wrote the three versions: the `INSERT` and the two `UPDATE`s.
 
-The last table shows why the address moved. All three versions are still on page 0, in slots 1, 2 and 3. Slots 1 and 2 have a non-zero `t_xmax`, 733 and 734, which are the transactions that replaced them, and each `t_ctid` points at its successor: slot 1 at `(0,2)` and slot 2 at `(0,3)`. Only slot 3, whose `t_xmax` is 0, is the live row. So an `UPDATE` is an insert of a new version plus a stamp on the old one, and a `DELETE` is just the stamp. Nothing is overwritten.
+The last table shows why the address moved. All three versions are still on page 0, in slots 1, 2 and 3. Slots 1 and 2 have a non-zero `t_xmax` (733 and 734, the transactions that replaced them) and each `t_ctid` points at its successor. Only slot 3 is live. So an `UPDATE` is an insert of a new version plus a stamp on the old one, and a `DELETE` is just the stamp. Nothing gets overwritten.
 
 </Sub>
 
 <Sub n="2.2" title="The header in front of every version">
 
-The fields that just did the work sit in a header at the front of every tuple. Postgres's source defines it like this, with `/* ... */` standing in for the parts left out:
+Those fields sit in a header at the front of every tuple. Here it is in Postgres's source, with `/* ... */` standing in for the parts left out:
 
 <SourceRead
   file="src/include/access/htup_details.h"
@@ -177,17 +172,11 @@ struct HeapTupleHeaderData
 ```
 </SourceRead>
 
-| Field | What it's for |
-|---|---|
-| `t_xmin` | The transaction that created this version |
-| `t_xmax` | The transaction that deleted or replaced it; 0 while it's current |
-| `t_ctid` | Points at itself, or at the newer version that replaced it |
-| `t_infomask` | Flag bits, among them the hint bits of section 3.2 and the frozen flag of section 6 |
-| `t_hoff` | Where the data starts, after the header, null bitmap and alignment padding |
+`t_infomask` holds flag bits, including the hint bits of section 3.2 and the frozen flag of section 6. `t_hoff` says where the data starts, after the header, the null bitmap and some padding.
 
-Every version of every row pays for this header. After alignment the 23 bytes become 24 (`t_hoff = 24` in the page we read). A row of two integers and the word `hello` took **38 bytes** in the heap: 24 of header and 14 of data. Add the 4-byte line pointer and it's 42 bytes of page for 14 bytes of payload, so for narrow tables the header is most of the table.
+Every version of every row pays for this header. After alignment the 23 bytes become 24 (`t_hoff = 24` in the page we read). A row of two integers and the word `hello` takes **38 bytes** in the heap, 24 of header and 14 of data. Add the 4-byte line pointer and that's 42 bytes of page for 14 bytes of payload, so on narrow tables the header is probably most of the storage.
 
-Keeping old versions costs a header and a slot each, and a pile of dead rows to clean up later. Postgres could have overwritten the balance and saved all of that, so why doesn't it? The answer appears the moment a second person looks at account 1 while we're changing it.
+Keeping old versions costs a header and a slot each, plus a pile of dead rows to clean up later. Postgres could have overwritten the balance and saved all of that. What makes it keep them shows up the moment a second person looks at account 1 while we're changing it.
 
 </Sub>
 
@@ -197,9 +186,9 @@ Keeping old versions costs a header and a slot each, and a pile of dead rows to 
 
 Suppose a report starts reading all the accounts right after the `INSERT`, when account 1 holds 100, and takes a while to finish. While it runs, your two updates set the balance to 90 and then 80, and each commits. What should the report see for account 1?
 
-If Postgres overwrote the row, every answer would be bad. A report could read 100 for some accounts and 90 for others, a total that never existed at any single moment. Or one side would have to wait with a lock until the other finished. Keeping the old versions gives a third answer: the report keeps reading the version that was current when it began, a new query reads the newest one, and nobody waits. Postgres calls this **multi-version concurrency control**, or **MVCC**. Readers never block writers and writers never block readers, because each query is shown the database as of a single moment.
+If Postgres overwrote the row, every answer would be bad. A report might read 100 for some accounts and 90 for others, a total that never existed at any one moment. Or one side would have to wait on a lock until the other finished. Keeping the old versions gives a third answer. The report keeps reading the version that was current when it began, a new query reads the newest one, and nobody waits. Postgres calls this **multi-version concurrency control**, or **MVCC**: readers never block writers and writers never block readers, because each query is shown the database as of a single moment.
 
-Watch the page, and what each of the two readers gets from it.
+Watch the page, and what each reader gets from it.
 
 <Scene
   title="Account 1 updated twice while a report is reading"
@@ -245,23 +234,23 @@ A snapshot is a small record taken when a statement starts: the next transaction
 | Committed before your snapshot | In progress, or committed after | Yes: the delete hasn't happened for you |
 | In progress, aborted, or after your snapshot | Anything | No |
 
-Apply it to the report in the diagram. Slot 1 has an `xmin` of 732, committed before the report's snapshot, and an `xmax` of 733, which hadn't committed when the snapshot was taken, so it falls in the third row and the report sees it. Slot 2 has an `xmin` of 733, which hadn't committed yet, so it falls in the fourth row and the report can't see it.
+Apply it to the report in the diagram. Slot 1 has an `xmin` of 732, committed before the report's snapshot, and an `xmax` of 733, which hadn't committed when the snapshot was taken. That's the third row, so the report sees it. Slot 2 has an `xmin` of 733, which hadn't committed yet, so it falls in the fourth row and the report can't see it.
 
 Deciding whether 733 committed means looking it up in the commit log, `pg_xact`, a compact record of how every transaction ended. Doing that for every tuple of every query would be slow, so whichever reader finds out first writes the answer into the tuple's header as a **hint bit** (a flag in `t_infomask`), and later readers skip the lookup.
 
 <Why>Why does a SELECT sometimes write to disk?</Why>
 
-Because setting a hint bit changes the page in memory, which makes it **dirty**, the word chapter 08 used for a page that has changed in memory and must be written back to disk later. So the first read of freshly loaded data writes more than you'd expect, and with page checksums or `wal_log_hints` turned on it also adds records to the write-ahead log of section 8. It happens once per tuple, and it surprises people who run benchmarks right after a bulk load.
+Setting a hint bit changes the page in memory, which makes it **dirty**, the word chapter 08 used for a page that has changed in memory and must be written back later. So the first read of freshly loaded data writes more than you'd expect, and with page checksums or `wal_log_hints` turned on it also adds records to the write-ahead log of section 8. It happens once per tuple, and it probably surprises everyone who benchmarks right after a bulk load.
 
 </Sub>
 
 <Sub n="3.3" title="Why not overwrite, like MySQL?">
 
-MySQL's InnoDB engine does overwrite the row in place. It keeps the old version in a separate undo log, which readers rebuild old values from. Postgres keeps the old versions in the table itself. That makes rollback free: the versions an aborted transaction wrote are never visible to anyone, so nothing has to be copied back. It also means crash recovery never has to undo anything, for the same reason. The price is cleanup, because the dead versions sit in the table until something removes them, and that something is vacuum (section 5).
+MySQL's InnoDB engine does overwrite the row in place, and keeps the old version in a separate undo log that readers rebuild old values from. Postgres keeps old versions in the table itself. That makes rollback free, since the versions an aborted transaction wrote are never visible to anyone and nothing has to be copied back. Crash recovery doesn't have to undo anything either. You pay in cleanup, because dead versions sit in the table until vacuum removes them (section 5).
 
-This idea is older than Postgres's SQL. Michael Stonebraker's [The Design of the POSTGRES Storage System](https://dsf.berkeley.edu/papers/ERL-M87-06.pdf) (VLDB 1987) described a "no-overwrite" store that kept every version and needed no write-ahead log. Postgres kept the no-overwrite heap and added the log in [7.1](https://www.postgresql.org/docs/release/7.1.0/), in 2001.
+It's an old idea, older than Postgres's SQL. Michael Stonebraker's [The Design of the POSTGRES Storage System](https://dsf.berkeley.edu/papers/ERL-M87-06.pdf) (VLDB 1987) described a "no-overwrite" store that kept every version and needed no write-ahead log. Postgres kept the no-overwrite heap and added the log in [7.1](https://www.postgresql.org/docs/release/7.1.0/), in 2001.
 
-There's a catch we skipped over. Each new version has a new ctid, and the structures that find rows by address still hold the old one.
+There's a catch we skipped. Each new version has a new ctid, and the structures that find rows by address still hold the old one.
 
 </Sub>
 
@@ -269,17 +258,17 @@ There's a catch we skipped over. Each new version has a new ctid, and the struct
 
 <Sub n="4.1" title="Every version has a new address">
 
-Finding account 1 by its `id` without reading the whole heap is the job of an **index**: a separate sorted structure (usually a B-tree, which chapter 18 covers) whose entries pair a column value with a ctid. Our index on `id` holds an entry that says "id 1 is at `(0,1)`". After our first `UPDATE` the live version is at `(0,2)`, and the index still says `(0,1)`.
+Finding account 1 by its `id` without reading the whole heap is the job of an **index**: a separate sorted structure (usually a B-tree, which chapter 18 covers) whose entries pair a column value with a ctid. Our index on `id` holds an entry that says "id 1 is at `(0,1)`". After the first `UPDATE` the live version is at `(0,2)`, and the index still says `(0,1)`.
 
-The most direct fix would be to add a new entry, "id 1 is at `(0,2)`", to every index on the table, on every update, even when no indexed column changed. A table with five indexes would then do six writes to change one balance. One small change turning into many physical writes is called **write amplification**, and it's what Uber described in 2016 when it [moved from Postgres to MySQL](https://www.uber.com/blog/postgres-to-mysql-migration/): "a small logical update (say, writing a few bytes) becomes a much larger, costly update when translated to the physical layer."
+The obvious fix is to add a new entry, "id 1 is at `(0,2)`", to every index on the table on every update, even when no indexed column changed. A table with five indexes would do six writes to change one balance. One small change turning into many physical writes is called **write amplification**, and it's what Uber described in 2016 when it [moved from Postgres to MySQL](https://www.uber.com/blog/postgres-to-mysql-migration/): "a small logical update (say, writing a few bytes) becomes a much larger, costly update when translated to the physical layer."
 
 </Sub>
 
 <Sub n="4.2" title="Heap-only tuples">
 
-**HOT** (heap-only tuples, added in [8.3](https://www.postgresql.org/docs/release/8.3.0/)) removes that cost in a common case. If no indexed column changed and the new version fits on the same page, Postgres writes the new version without touching any index. Postgres flags the new version *heap-only*, because no index points at it, and the old version *HOT-updated*. An index scan still arrives at the old slot through the stale ctid, and from there it follows the `t_ctid` pointers to the live version.
+**HOT** (heap-only tuples, added in [8.3](https://www.postgresql.org/docs/release/8.3.0/)) removes that cost in a common case. If no indexed column changed and the new version fits on the same page, Postgres writes the new version without touching any index. It flags the new version *heap-only*, because no index points at it, and the old version *HOT-updated*. An index scan still arrives at the old slot through the stale ctid, and from there it follows the `t_ctid` pointers to the live version.
 
-This run shows those flags on a page. It uses a table with a third column, `note`, so run it in a fresh database (`CREATE DATABASE hot;` and then `\c hot`), because it creates its own `acct`. Its two `&` expressions test bits of `t_infomask2`: 16384 (`0x4000`) is the HOT-updated flag and 32768 (`0x8000`) is the heap-only flag.
+This run shows the flags on a page. It creates its own `acct` with a third column, `note`, so use a fresh database (`CREATE DATABASE hot;` then `\c hot`). The two `&` expressions test bits of `t_infomask2`: 16384 is the HOT-updated flag and 32768 is the heap-only flag.
 
 <TryIt what="Insert one row, update it, and read the page" lang="sql" toolchain="PostgreSQL 16.15, pageinspect">
 ```sql
@@ -308,9 +297,9 @@ still holds balance 100, with `xmax = 734` and a `t_ctid` pointing forward to
 </Output>
 </TryIt>
 
-Slot 1 is HOT-updated and slot 2 is heap-only, exactly the pair described above. Both tuples are 38 bytes (`lp_len`), the size we worked out in section 2.2. Because `balance` has no index, no index had to learn about slot 2.
+Slot 1 is HOT-updated and slot 2 is heap-only. Both tuples are 38 bytes (`lp_len`), the size from section 2.2, and since `balance` has no index, no index had to learn about slot 2.
 
-Here is the same idea on account 1 with two indexes, one on `id` and one on `balance`, and a `note` column. We'll change an unindexed column first and then an indexed one.
+Now account 1 with two indexes, one on `id` and one on `balance`, plus the `note` column. We'll change an unindexed column first and then an indexed one.
 
 <Scene
   title="One HOT update, then one that can't be HOT"
@@ -349,7 +338,7 @@ Here is the same idea on account 1 with two indexes, one on `id` and one on `bal
   ]}
 />
 
-The condition "fits on the same page" is why the setting `fillfactor` exists. A table with `fillfactor = 90` leaves 10% of every page empty when rows are first inserted, as landing space for new versions.
+"Fits on the same page" is why the setting `fillfactor` exists. A table with `fillfactor = 90` leaves 10% of every page empty when rows are first inserted, as landing space for new versions.
 
 <Predict
   q="A 100,000-row table has fillfactor 90 and no autovacuum. You run one UPDATE that changes a non-indexed column on every row. Roughly what fraction of those updates are HOT?"
@@ -367,9 +356,9 @@ rows' new versions go to new pages at the end of the table, and those updates
 must add index entries. In the run below it was 10,170 of 100,000.
 </Predict>
 
-Here is that run, and the same tables under random single-row updates, which is the pattern of a busy application where each transaction touches one row. `pgbench` is Postgres's own benchmarking tool. Its `-n` option skips the vacuum it would otherwise run first, `-f` names a file of SQL to repeat, and `-t 200000` makes the run 200,000 transactions.
+Here's that run, plus the same tables under random single-row updates, the pattern of a busy application. `pgbench` is Postgres's own benchmarking tool: `-n` skips its initial vacuum, `-f` names a file of SQL to repeat, and `-t 200000` runs 200,000 transactions.
 
-<TryIt what="HOT rate and table growth, bulk UPDATE versus random single-row updates" lang="shell" toolchain="PostgreSQL 16.15, pgbench, shared 4-CPU container, linuxkit 6.10">
+<TryIt what="HOT rate and table growth, bulk UPDATE versus random single-row updates" lang="shell" toolchain="PostgreSQL 16.15, pgbench">
 ```shell
 # 100,000 rows of (int, int, 80-byte text), autovacuum off, primary key on id.
 # Bulk: one statement updates every row.
@@ -395,19 +384,19 @@ at fillfactor 100.
 </Output>
 </TryIt>
 
-Bulk updates behave as the prediction says: with `fillfactor 100` none of the new versions fit on their page, with `fillfactor 90` about a tenth did, and either way the table's file roughly doubled, because the old versions are still sitting in it. Random updates tell a different story. They barely grew the table and almost all were HOT, even on pages with no spare room at the start.
+Bulk updates match the prediction, and either way the file roughly doubled, because the old versions are still sitting in it. Random updates tell a different story: they barely grew the table and almost all were HOT, even on pages with no spare room at the start.
 
 <Why>How can random updates be 98% HOT on a full page?</Why>
 
-Because of **page pruning**. When a query visits a page that's short on space, Postgres frees the bytes of any dead versions on it that no snapshot can see any more, right then, without waiting for vacuum. The first update on a full page has to put its new version on another page, and it leaves the old version behind, dead. The next time a query visits that page, pruning reclaims those bytes, and the following update on the page fits there and is HOT. With updates spread at random over the table, most pages settle into that cycle.
+It's page pruning. When a query visits a page that's short on space, Postgres frees the bytes of any dead versions on it that no snapshot can see any more, right then, without waiting for vacuum. The first update on a full page has to put its new version on another page, and it leaves the old version behind, dead. The next visit prunes that page, and the following update fits there and is HOT. With updates spread at random over the table, most pages probably settle into that cycle.
 
-Changing an indexed column is the case that hurts, and it's the case the Uber post is about. Take a table with three indexes, one of them on an `email` column, and `fillfactor 90`. Fifty thousand random updates to a column with no index were all HOT. The same number of updates to `email` gave zero HOT updates, and section 8 shows how much extra work that is.
+Changing an indexed column is the case that hurts, and it's what Uber's post is about. Take a table with three indexes, one of them on an `email` column, and `fillfactor 90`. Fifty thousand random updates to a column with no index were all HOT. The same number of updates to `email` gave zero HOT updates, and section 8 shows how much extra work that is.
 
 <Callout label="Design implication">
-Every index makes updates more expensive as well as inserts, because it can stop an update being HOT. Check `n_tup_hot_upd` against `n_tup_upd` in `pg_stat_user_tables` for your busiest tables. If the ratio is low, the cause is probably an index on a column that changes often, like `updated_at`.
+Every index makes updates more expensive as well as inserts, because it can stop an update being HOT. Compare `n_tup_hot_upd` with `n_tup_upd` in `pg_stat_user_tables` for your busiest tables. If the ratio is low, there's probably an index on a column that changes often, like `updated_at`.
 </Callout>
 
-Pruning cleans up inside one page when a query happens to visit it. Dead versions it doesn't reach, like the ones the bulk update left behind, stay in the file, and something has to go through the table and remove them.
+Pruning only cleans the page a query happens to visit. Dead versions it doesn't reach, like the ones the bulk update left behind, stay in the file, and something has to walk the whole table to remove them.
 
 </Sub>
 
@@ -415,9 +404,9 @@ Pruning cleans up inside one page when a query happens to visit it. Dead version
 
 <Sub n="5.1" title="What one vacuum pass does">
 
-A version is dead when no snapshot, now or later, can see it, like slots 1 and 2 at the end of the first diagram. Dead versions can go, and the job that removes them is **vacuum**. To know which versions are dead, vacuum first works out the **horizon**: the number of the oldest transaction that any snapshot still open in the database may need. Vacuum's own output calls it the *removable cutoff*. A version whose replacement committed before the horizon can't be seen by anyone, so it can be removed.
+A version is dead when no snapshot, now or later, can see it, like slots 1 and 2 at the end of the first diagram. The job that removes them is **vacuum**. To know which versions are dead, it first works out the **horizon**: the number of the oldest transaction that any open snapshot in the database may still need. Vacuum's own output calls it the *removable cutoff*. A version whose replacement committed before the horizon can't be seen by anyone, so it can go.
 
-Vacuum then walks the table's pages. It skips any page that the **visibility map** marks as all-visible, a bitmap with one bit per page saying that every version on the page is visible to everyone, so there is nothing to clean. On every other page it removes dead versions. Once a page has room again, vacuum notes it in the **free space map**, a small side file that records roughly how much room each page has, so that later inserts and updates can find a page with space without searching the table. Here is the page from the last section, after the report is long gone and the horizon has moved past slots 1 and 2.
+Vacuum then walks the table's pages. It skips any page that the **visibility map** marks as all-visible, a bitmap with one bit per page saying that every version on it is visible to everyone and there's nothing to clean. On every other page it removes dead versions, and once a page has room again it notes that in the **free space map**, a small side file recording roughly how much room each page has, so later inserts can find space without searching the table. Here's the page from the last section, after the report is long gone and the horizon has moved past slots 1 and 2.
 
 <Scene
   title="One vacuum of account 1's page"
@@ -442,7 +431,7 @@ Vacuum then walks the table's pages. It skips any page that the **visibility map
     { caption: "Vacuum **prunes** the page. Slot 2 was created by a HOT update, so no index points at it: its tuple and its slot are freed at once (`LP_UNUSED`). Slot 1 has index entries pointing at it, so only its tuple bytes are freed, and the slot stays as a stub (`LP_DEAD`).",
       change: [{ id: "s2", sub: "unused" }, { id: "s1", sub: "LP_DEAD stub", tone: "bad" }],
       focus: ["page"] },
-    { caption: "Vacuum remembers the address of every dead stub, here `(0,1)`, and scans **every index**, removing the entries that point at those addresses. On a table with several indexes this is usually the slowest step.",
+    { caption: "Vacuum remembers the address of every dead stub, here `(0,1)`, and scans **every index**, removing the entries that point at those addresses. On a table with several indexes this is usually the slowest step, though it depends on the table.",
       remove: ["i1", "b1"],
       focus: ["idx"], arrow: { from: "page", to: "idx", label: "dead: (0,1)" } },
     { caption: "Back to the heap. Nothing points at slot 1 any more, so the stub can be freed as well: `LP_UNUSED`.",
@@ -457,17 +446,11 @@ Vacuum then walks the table's pages. It skips any page that the **visibility map
   ]}
 />
 
-In words, one pass has five parts. Vacuum computes the horizon. It scans the heap, skipping all-visible pages, and prunes dead versions older than the horizon, collecting the addresses of the stubs in memory. It scans every index and removes the entries that point at those addresses. It goes back to the heap and frees the stubs. And it updates the free space map and the visibility map, and freezes old tuples, a second job that section 6 explains. `maintenance_work_mem` limits the memory for the list of dead addresses; when the list fills, vacuum has to stop and do an index pass early, so a small budget means more index passes.
+Vacuum also freezes old tuples on the way, a second job that section 6 explains. `maintenance_work_mem` limits the memory for the list of dead addresses, and when the list fills, vacuum has to stop and do an index pass early. A small budget means more index passes, which is most likely where a slow vacuum spends its time.
 
 <Why>Why doesn't VACUUM give the disk space back?</Why>
 
-Because it frees space inside pages, for future rows of the same table. It only shortens the file if the pages at the very end are empty. In section 4, a bulk update doubled a table to **25.2 MB**, and it stayed at 25.2 MB after `VACUUM` removed all 100,000 dead versions. `VACUUM FULL` rewrote it to **12.6 MB**, and took an `ACCESS EXCLUSIVE` lock to do it, which means no reads or writes on the table for the duration.
-
-| Tool | Returns disk to the OS | Lock | Use when |
-|---|---|---|---|
-| `VACUUM` | Only empty pages at the end | Allows reads and writes | Always; autovacuum runs it for you |
-| `VACUUM FULL` | Yes, rewrites the table | Blocks everything | A maintenance window, a small table |
-| `pg_repack` (extension) | Yes, rebuilds online | Brief locks at start and end | A big bloated table you can't take offline |
+Vacuum frees space inside pages, for future rows of the same table, and only shortens the file if the pages at the very end are empty. In section 4 a bulk update doubled a table to **25.2 MB**, and it stayed at 25.2 MB after `VACUUM` removed all 100,000 dead versions. `VACUUM FULL` rewrote it to **12.6 MB**, and took an `ACCESS EXCLUSIVE` lock to do it, which means no reads or writes on the table for the duration. The third option is `pg_repack`, an extension that rebuilds the table online with only brief locks at the start and end. Use it for a big bloated table you can't take offline, if you can live with a few brief locks.
 
 </Sub>
 
@@ -493,20 +476,9 @@ Nobody runs `VACUUM` by hand on every table. A background process called **autov
 ```
 </SourceRead>
 
-With the defaults (a base threshold of 50 and a scale factor of 0.2), a table is vacuumed once its dead tuples exceed **50 plus 20% of its rows**. A second threshold, based on inserts and added in [Postgres 13](https://www.postgresql.org/docs/13/routine-vacuuming.html), exists so that append-only tables get vacuumed (and frozen, which section 6 explains) too.
+With the defaults (a base threshold of 50 and a scale factor of 0.2), a table is vacuumed once its dead tuples exceed **50 plus 20% of its rows**. A second threshold, based on inserts and added in [Postgres 13](https://www.postgresql.org/docs/13/routine-vacuuming.html), makes sure append-only tables get vacuumed (and frozen, which section 6 explains) too.
 
-<Why>Why does autovacuum fall behind on big tables?</Why>
-
-There are two reasons. With the default scale factor, a billion-row table waits for 200 million dead tuples before anything happens. And autovacuum is throttled on purpose: with `vacuum_cost_limit = 200` and `autovacuum_vacuum_cost_delay = 2 ms`, it sleeps every time it has done a small budget of page work, so that it doesn't swamp your disks.
-
-| Setting | Default on 16 | What to change for a large, busy table |
-|---|---|---|
-| `autovacuum_vacuum_scale_factor` | 0.2 | Per table, 0.01 or lower |
-| `autovacuum_vacuum_cost_limit` | -1 (uses `vacuum_cost_limit` = 200) | Raise it, often by 5–10×, if your disks have headroom |
-| `autovacuum_max_workers` | 3 | More only helps if many tables need work at once |
-| `maintenance_work_mem` | 64 MB | More means fewer index passes per vacuum |
-
-Per-table settings go in `ALTER TABLE … SET (autovacuum_vacuum_scale_factor = 0.01)`.
+That's fine for small tables and hopeless for big ones, since a billion-row table waits for 200 million dead tuples before anything happens. Autovacuum is also throttled on purpose: with `vacuum_cost_limit = 200` and `autovacuum_vacuum_cost_delay = 2 ms` it sleeps after every small budget of page work, so it doesn't swamp your disks. For a large, busy table you'd set the scale factor per table, to 0.01 or lower (`ALTER TABLE … SET (autovacuum_vacuum_scale_factor = 0.01)`), and probably raise the cost limit five to ten times if the disks have headroom. A larger `maintenance_work_mem` (default 64 MB) means fewer index passes per vacuum.
 
 Tuned or not, vacuum can only remove what the horizon allows, and the horizon is set by the oldest snapshot anyone is still holding.
 
@@ -514,7 +486,7 @@ Tuned or not, vacuum can only remove what the horizon allows, and the horizon is
 
 <Sub n="5.3" title="The transaction that holds everything back">
 
-One old snapshot holds back cleanup in every table of its database. (A replication slot or a standby's feedback, listed below, holds back every database.) We can make one on purpose. The commands below run in a shell inside the container from section 2 (`docker exec -it pgdemo sh`), and `export PGUSER=postgres` makes every `psql` connect as the `postgres` user. We create a table `v` of 100,000 rows with autovacuum switched off, so that only our own vacuum runs. In session 1, `begin isolation level repeatable read` followed by a query takes a snapshot, and `pg_sleep(15)` keeps it open for 15 seconds while the trailing `&` runs it in the background. Session 2 then updates every row, looks at the open transactions in `pg_stat_activity`, and runs `vacuum (verbose)`, which prints a report. A `sleep 1` gives session 1 a moment to take its snapshot first.
+A single old snapshot holds back cleanup in every table of its database, and we can make one on purpose. Run this in a shell inside the container from section 2 (`docker exec -it pgdemo sh`). We create a table `v` of 100,000 rows with autovacuum off, so only our own vacuum runs. Session 1 takes a snapshot with `begin isolation level repeatable read` and a query, then `pg_sleep(15)` holds it open for 15 seconds in the background. Session 2 updates every row, looks at the open transactions in `pg_stat_activity`, and runs `vacuum (verbose)`, which prints a report.
 
 <TryIt what="Hold a REPEATABLE READ snapshot open, update 100,000 rows, and vacuum" lang="shell" toolchain="PostgreSQL 16.15 (postgres:16-alpine)">
 ```shell
@@ -546,22 +518,15 @@ to search your logs for is **"dead but not yet removable"**.
 </Output>
 </TryIt>
 
-The activity table names the culprit: session 1 holds a snapshot with `backend_xmin` 775, and that number is the horizon. Vacuum's report agrees, with a removable cutoff of 775. Vacuum counts the 100,000 versions replaced by the `UPDATE` as dead, because the transaction that replaced them committed. But session 1's snapshot was taken before that commit, so session 1 can still see the old versions and may read them, and vacuum leaves all 100,000 in place. Once session 1 finishes, the horizon moves forward and the same vacuum removes them.
+The activity table names the culprit: session 1 holds a snapshot with `backend_xmin` 775, and that number is the horizon. Vacuum's report agrees, with a removable cutoff of 775. Vacuum counts the 100,000 versions replaced by the `UPDATE` as dead, because the transaction that replaced them committed. But session 1's snapshot was taken before that commit, so session 1 can still see the old versions, and vacuum leaves all 100,000 where they are. Once session 1 finishes, the horizon moves forward and the same vacuum removes them.
 
-Anything that pins an old transaction number does the same:
-
-| What holds the horizon | Where to see it | Fix |
-|---|---|---|
-| A long transaction, or one left `idle in transaction` (open but doing nothing) | `pg_stat_activity.backend_xmin`, `state` | End it; set `idle_in_transaction_session_timeout` |
-| A replica with `hot_standby_feedback = on` running a long query | `pg_stat_replication.backend_xmin` | Shorter replica queries, or accept cancellations (section 9.4) |
-| A replication slot nobody consumes | `pg_replication_slots.xmin`, `catalog_xmin` | Drop the slot |
-| A forgotten prepared transaction (one parked by two-phase commit) | `pg_prepared_xacts` | `COMMIT PREPARED` or `ROLLBACK PREPARED` |
+A long transaction isn't the only thing that pins an old number. A session left `idle in transaction` (open but doing nothing) does it, and `idle_in_transaction_session_timeout` is the setting that ends such sessions. So does a replica with `hot_standby_feedback = on` running a long query, which shows up in `pg_stat_replication.backend_xmin` (section 9.4). So does a replication slot nobody consumes, visible in `pg_replication_slots` as `xmin` or `catalog_xmin`, which you fix by dropping the slot. And so does a forgotten prepared transaction, one parked by two-phase commit, listed in `pg_prepared_xacts`, which you end with `COMMIT PREPARED` or `ROLLBACK PREPARED`. A slot or a standby's feedback can hold back every database in the cluster, not only one.
 
 <Callout label="Common mistake" kind="warn">
 Don't tune autovacuum to run harder when the problem is a stuck horizon. If `VACUUM VERBOSE` says rows are "dead but not yet removable", no amount of vacuuming will help. Find the oldest `backend_xmin` first.
 </Callout>
 
-Vacuum has one more duty, and it's the reason you can't switch it off even on a table that never needs cleaning.
+Vacuum has one more duty, and it's the reason you can't switch it off even on a table that never needs cleaning. It's also what took Sentry down.
 
 </Sub>
 
@@ -569,15 +534,15 @@ Vacuum has one more duty, and it's the reason you can't switch it off even on a 
 
 <Sub n="6.1" title="A 32-bit counter on a circle">
 
-Transaction numbers in section 2 were 732, 733 and 734, which looks like a generous supply. But `xmin` and `xmax` in every tuple header are 32-bit numbers, and Postgres hands out the next number to every transaction that writes. At a few thousand write transactions a second, the counter gets halfway through its range in about five days, and what Postgres does about that is the reason vacuum can't be optional.
+Transaction numbers in section 2 were 732, 733 and 734, which looks like a generous supply. But `xmin` and `xmax` in every tuple header are 32-bit numbers, and Postgres hands out the next one to every transaction that writes. At a few thousand write transactions a second, the counter is probably halfway through its range in about five days.
 
 Postgres compares transaction ids modulo 2³². For any transaction, the 2³¹ ids behind it count as the past and the 2³¹ ahead of it count as the future, so there's no largest id, only a circle.
 
 <Why>What goes wrong when the counter laps?</Why>
 
-Account 1's first version has an `xmin` of 732, which is visible because 732 is in the past. Roughly 2.1 billion transactions later, 732 would suddenly be in the future, and that committed row would vanish from every query. Postgres stops accepting writes instead of letting that happen.
+Account 1's first version has an `xmin` of 732, which is visible because 732 is in the past. Roughly 2.1 billion transactions later, 732 would suddenly be in the future, and that committed row would vanish from every query. Postgres stops accepting writes before it lets that happen.
 
-The fix is **freezing**. Vacuum marks old tuples as frozen, meaning "committed, and older than everyone", and a frozen tuple is visible whatever the current transaction number is. Each table records `relfrozenxid`, the oldest unfrozen transaction number it could still contain, and each database records the minimum of those as `datfrozenxid`.
+The way out is **freezing**. Vacuum marks old tuples as frozen, meaning "committed, and older than everyone", and a frozen tuple is visible whatever the current transaction number is. Each table records `relfrozenxid`, the oldest unfrozen transaction number it could still contain, and each database records the minimum of those as `datfrozenxid`.
 
 <Picture
   src="/images/chapters/21-postgres/postgres-xid-circle.png"
@@ -587,7 +552,7 @@ The fix is **freezing**. Vacuum marks old tuples as frozen, meaning "committed, 
   href="https://commons.wikimedia.org/wiki/File:PostgreSQL_xid_cycle.svg"
 />
 
-This experiment makes one table with one row and reads the tuple's flags before and after `vacuum (freeze)`, a vacuum that freezes every tuple it can. `age(relfrozenxid)` counts how many transactions old that number is, and the expression `(t_infomask & 768) = 768` tests the two hint bits that together mean "frozen".
+This makes a one-row table and reads the tuple's flags before and after `vacuum (freeze)`, a vacuum that freezes every tuple it can. `age(relfrozenxid)` counts how many transactions old that number is, and `(t_infomask & 768) = 768` tests the two hint bits that together mean "frozen".
 
 <TryIt what="Freeze a tuple and watch relfrozenxid advance" lang="sql" toolchain="PostgreSQL 16.15, pageinspect">
 ```sql
@@ -612,13 +577,13 @@ compared with anything.
 </Output>
 </TryIt>
 
-In both rows `t_xmin` stays the same, but `frozen` flips from false to true, and `relfrozenxid` moves forward from 454806 to 454808, so the table's oldest possible unfrozen id is now two transactions younger and its age drops to 0.
+In both rows `t_xmin` stays the same, but `frozen` flips from false to true and `relfrozenxid` moves forward from 454806 to 454808. The table's oldest possible unfrozen id is now two transactions younger, and its age drops to 0.
 
 </Sub>
 
 <Sub n="6.2" title="The limits, from the source">
 
-Postgres doesn't wait until the last id before it acts. It computes a set of limits from the oldest `datfrozenxid`:
+Postgres doesn't wait for the last id before it acts. It computes a set of limits from the oldest `datfrozenxid`:
 
 <SourceRead
   file="src/backend/access/transam/varsup.c"
@@ -674,22 +639,20 @@ How much time that leaves depends on the write rate, which varies a lot with har
   result={{ label: "Freezing runs well inside a week, or the database stops", value: "days, not years" }}
 />
 
-That forced vacuum can cause an outage of its own. It's the vacuum you can't skip, on a table that's been ignored for 200 million transactions, so it scans every unfrozen page, and the lock conflicts that normally make autovacuum back off don't cancel it. A migration that needs an `ACCESS EXCLUSIVE` lock on that table will queue behind it, and every query on the table queues behind the migration.
+That forced vacuum can cause an outage of its own. It's the one you can't skip, on a table that's been ignored for 200 million transactions, so it scans every unfrozen page, and lock conflicts don't make it back off the way they do a normal autovacuum. A migration that needs an `ACCESS EXCLUSIVE` lock on that table queues behind it, and then every query on the table queues behind the migration.
 
 </Sub>
 
 <Sub n="6.3" title="Two outages">
 
-Both of these companies published what happened:
+Both of these companies published what happened.
 
-- **Sentry, July 2015.** Write load outran autovacuum, and the database stopped accepting writes for most of a US working day. Their writeup, [Transaction ID Wraparound in Postgres](https://blog.sentry.io/transaction-id-wraparound-in-postgres/), describes restarting in single-user mode and truncating a large, non-critical table to recover.
-- **Mailchimp's Mandrill, February 2019.** One shard hit wraparound protection and the outage lasted about 41 hours. The [postmortem](https://mailchimp.com/what-we-learned-from-the-recent-mandrill-outage/) explains that XIDs "are stored with 32 bits, and compared using modulo 2^32 arithmetic", and recovery again involved truncating tables so that vacuum could finish.
+- **Sentry, July 2015.** Write load outran autovacuum. The database went read-only for most of a US working day, and the team couldn't tell how long the vacuum still running would take. The writeup, [Transaction ID Wraparound in Postgres](https://blog.sentry.io/transaction-id-wraparound-in-postgres/), describes restarting in single-user mode and truncating a large, non-critical table to recover.
+- **Mailchimp's Mandrill, February 2019.** One shard hit wraparound protection and the outage lasted about 41 hours. The [postmortem](https://mailchimp.com/what-we-learned-from-the-recent-mandrill-outage/) explains that XIDs "are stored with 32 bits, and compared using modulo 2^32 arithmetic", and recovery again involved truncating tables so vacuum could finish.
 
-<Callout label="Design implication">
-Alert on `age(datfrozenxid)` per database and on the oldest `age(relfrozenxid)` per table, starting well below 200 million. By the time Postgres itself warns you, you're within 40 million transactions, which at the rate above is about two and a half hours.
-</Callout>
+Both teams ended up alerting on `age(datfrozenxid)` per database and on the oldest `age(relfrozenxid)` per table, starting well below 200 million. By the time Postgres itself warns you, you're within 40 million transactions, which at the rate above is about two and a half hours.
 
-The wraparound limit comes from a fixed-size field in the tuple header. The data after the header has a fixed limit too, the 8 KB page, which raises the next question: what happens to a value bigger than a page?
+Wraparound comes from a fixed-size field in the tuple header. The data after the header has a fixed limit too, the 8 KB page, so what happens to a value bigger than a page?
 
 </Sub>
 
@@ -719,7 +682,7 @@ When a tuple is larger than a threshold of about 2 KB, called `TOAST_TUPLE_THRES
 ```
 </SourceRead>
 
-TOAST aims to fit four tuples on a page, so for an 8 KB page the threshold is (8192 − 40) / 4 = 2,038, aligned down to **2,032 bytes**. We can find the byte where a value leaves the heap. We set the column's storage to `external`, which means "move out of line if needed, but don't compress", so only the size rule is at work. It inserts values of six lengths, then joins each row to its tuple on the page through `ctid` to read the tuple's size, `lp_len`.
+TOAST aims to fit four tuples on a page, so for an 8 KB page the threshold is (8192 − 40) / 4 = 2,038, aligned down to **2,032 bytes**. To find the byte where a value leaves the heap, we set the column's storage to `external` ("move out of line if needed, but don't compress") so only the size rule is at work, insert values of six lengths, and join each row to its tuple through `ctid` to read the tuple's size, `lp_len`.
 
 <TryIt what="Find the byte where a value leaves the heap" lang="sql" toolchain="PostgreSQL 16.15, pageinspect">
 ```sql
@@ -751,7 +714,7 @@ pointer. Postgres stored the values in chunks of at most 1,996 bytes; the
 </Output>
 </TryIt>
 
-The calculation holds to the byte. A 2,000-byte body gives a 2,032-byte tuple, exactly the threshold, and the rule is "larger than", so it stays. A 2,001-byte body moves out, and from then on the tuple is 46 bytes however big the value is.
+The arithmetic holds to the byte. A 2,000-byte body gives a 2,032-byte tuple, exactly the threshold, and the rule is "larger than", so it stays. A 2,001-byte body moves out, and from then on the tuple is 46 bytes however big the value is.
 
 </Sub>
 
@@ -764,13 +727,13 @@ The calculation holds to the byte. A 2,000-byte body gives a 2,032-byte tuple, e
 | `repeat('a', 100000)` | 1,156 bytes | 411 bytes |
 | 3,125 concatenated MD5 hex strings | not compressed | not compressed |
 
-Neither compressor shrinks the hex text, because both are pure LZ compressors: they replace repeated byte sequences with back-references, and they have no entropy coding that could exploit a 16-letter alphabet. Random hex has few repeats, so `pglz` gives up and stores the value as it is.
+Neither compressor shrinks the hex text. Both replace repeated byte sequences with back-references and have no entropy coding to exploit a 16-letter alphabet, and random hex has few repeats, so they give up and store the value as it is.
 
-TOAST has a pleasant side effect for our update. Changing a row without changing its toasted column copies the 18-byte pointer, not the value. With a 100,000-byte body, updating `id` left the TOAST table at 122,880 bytes, and appending one character to the body grew it to 221,184, because the changed value was stored again in full.
+TOAST has a pleasant side effect for our update. Changing a row without changing its toasted column copies the 18-byte pointer and leaves the value alone. With a 100,000-byte body, updating `id` left the TOAST table at 122,880 bytes, and appending one character to the body grew it to 221,184, because the changed value was stored again in full.
 
-The reverse is the usual way TOAST hurts. A large `jsonb` document that is rewritten often, kept in one column, writes the whole compressed document again on every change to any key, both to the TOAST table and to the log (section 8). If one field changes often, give it its own column.
+TOAST hurts in the opposite case. A large `jsonb` document that's rewritten often, kept in one column, writes the whole compressed document again on every change to any key, both to the TOAST table and to the log (section 8). If one field changes often, give it its own column.
 
-Everything we've followed so far, the new versions, the stamps, the vacuum clean-up and the TOAST chunks, happens to pages in memory. The next question is what happens when the power goes out.
+All of this happens to pages in memory. What happens when the power goes out?
 
 </Sub>
 
@@ -778,11 +741,11 @@ Everything we've followed so far, the new versions, the stamps, the vacuum clean
 
 <Sub n="8.1" title="Changes happen in memory">
 
-When Postgres changes a page, it changes a copy held in memory, in a region called **shared buffers**. That's Postgres's own cache of pages, much like the OS page cache of chapter 08, and it behaves the same way: the page becomes dirty and is written to the table's file later. So when your `COMMIT` returns, account 1's new balance may exist only in memory while the file still says 100. A power cut at that moment would lose a commit that Postgres had already reported as done.
+When Postgres changes a page, it changes a copy held in memory, in a region called **shared buffers**. That's Postgres's own cache of pages, much like the OS page cache of chapter 08, and it behaves the same way: the page becomes dirty and is written to the table's file later. So when your `COMMIT` returns, account 1's new balance may exist only in memory while the file still says 100. A power cut at that moment would lose a commit Postgres had already reported as done.
 
-Chapter 08's answer was `fsync`, and we could use it here by writing and flushing every changed page at commit. But one commit might touch five pages scattered across three tables and two indexes, and that's five random 8 KB writes and flushes before the client hears anything.
+Chapter 08's answer was `fsync`, and we could write and flush every changed page at commit. But one commit might touch five pages scattered across three tables and two indexes, that's five random 8 KB writes and flushes before the client hears anything.
 
-The fix is to write down what's about to change, in one place, before changing anything else. Postgres appends a short description of every change to a single file, the **write-ahead log**, or **WAL**. Each record has a position in the log, its **log sequence number** or **LSN**, which only ever goes up, and when a record changes a page, Postgres stamps the page's header with that record's LSN. The rule is that a change's log record must be on disk before the data page it describes. The stamp is how it's enforced: before writing a page to the table's file, Postgres checks that the log has been flushed at least up to the page's LSN. With that rule, a commit only has to flush the log, and any crash can be repaired by replaying the log.
+What we want is to write down what's about to change, in one place, before changing anything else. Postgres appends a short description of every change to a single file, the **write-ahead log**, or **WAL**. Each record has a position in the log, its **log sequence number** or **LSN**, which only ever goes up, and when a record changes a page, Postgres stamps the page's header with that record's LSN. The rule is that a change's log record must be on disk before the data page it describes, and the stamp is how it's enforced: before writing a page to the table's file, Postgres checks that the log has been flushed at least up to the page's LSN. With that rule a commit only has to flush the log, and any crash can be repaired by replaying the log.
 
 <Picture
   src="/images/chapters/21-postgres/postgres-processes-memory.png"
@@ -796,7 +759,7 @@ The fix is to write down what's about to change, in one place, before changing a
 
 <Sub n="8.2" title="One commit, then a crash">
 
-Here is the update of account 1 from 100 to 90, committing, followed by a power cut. Two more pieces appear in it. Each client connection is served by its own Postgres server process, called a **backend**, and the backend is what changes pages and writes log records for that client. Log records aren't written to the file one at a time; the backend first appends them to the **WAL buffers**, a small area of shared memory, and they go to the WAL file in batches. Real LSNs are byte offsets, so the picture numbers them 1 and 2 to keep it small. A **checkpoint**, which turns up in the last frame, is a periodic moment when Postgres writes every dirty page to its file and notes the log position, so that recovery only has to replay the log from there.
+Here's the update of account 1 from 100 to 90, committing, followed by a power cut. Two more pieces appear. Each client connection is served by its own Postgres server process, called a **backend**, and the backend is what changes pages and writes log records for that client. Log records aren't written to the file one at a time. The backend first appends them to the **WAL buffers**, a small area of shared memory, and they go to the WAL file in batches. Real LSNs are byte offsets, so the picture numbers them 1 and 2 to keep it small. A **checkpoint**, which turns up in the last frame, is a periodic moment when Postgres writes every dirty page to its file and notes the log position, so recovery only has to replay the log from there.
 
 <Scene
   title="One UPDATE and COMMIT, a crash, and the replay"
@@ -840,9 +803,9 @@ Here is the update of account 1 from 100 to 90, committing, followed by a power 
   ]}
 />
 
-It sounds as if writing everything twice must be slower than writing it once, so why is it faster? Because the log is sequential and compact, and the data pages are neither. A commit that touched five scattered pages flushes a few hundred bytes of log, appended at the end of one file, instead of five random 8 KB writes. That's the performance argument the 7.1 release notes made when the log was added.
+Writing everything twice sounds slower than writing it once, so why is it faster? Because the log is sequential and compact, and the data pages are neither. A commit that touched five scattered pages flushes a few hundred bytes of log, appended at the end of one file, instead of five random 8 KB writes. That was the performance argument in the 7.1 release notes when the log was added.
 
-One thing the picture leaves out is that a dirty page nobody writes back would stay in memory forever. The checkpoint in the last frame, or the background writer (a process that trickles dirty pages out between checkpoints), writes pages back, and neither ever writes a page whose LSN is ahead of the flushed log, which is the rule from 8.1.
+One thing the picture leaves out: a dirty page nobody writes back would stay in memory forever. The checkpoint in the last frame, or the background writer (a process that trickles dirty pages out between checkpoints), writes them back, and neither ever writes a page whose LSN is ahead of the flushed log. That's the rule from 8.1.
 
 </Sub>
 
@@ -850,7 +813,7 @@ One thing the picture leaves out is that a dirty page nobody writes back would s
 
 There's a hole in the recovery story. A crash in the middle of an 8 KB page write can leave a page that's half old and half new, because the OS and the disk usually write in 4 KB units. This is a **torn page**, and replaying a small log record onto it doesn't repair it.
 
-So the first time a page changes after each checkpoint, Postgres writes the **whole page** into the log, and replay starts from that full image. You can see it in the log volume. The run forces a checkpoint with `checkpoint;`, makes single-row updates on one page, and reads the log with `pg_waldump`, a tool that prints log records between two LSNs.
+So the first time a page changes after each checkpoint, Postgres writes the **whole page** into the log, and replay starts from that full image. You can see it in the log volume. This run forces a checkpoint, makes single-row updates on one page, and reads the log with `pg_waldump`, a tool that prints log records between two LSNs.
 
 <TryIt what="WAL bytes for the same single-row UPDATE, before and after a checkpoint" lang="shell" toolchain="PostgreSQL 16.15, pg_waldump">
 ```shell
@@ -875,17 +838,17 @@ page, so it carried two images.
 </Output>
 </TryIt>
 
-That kind of update costs 176 bytes of log when the page has already been imaged since the last checkpoint and 8,336 bytes when it's the first touch. In the records above, the `HOT_UPDATE` itself is 71 bytes and the commit record is 34. The big record is the `PRUNE` one, carrying an 8,196-byte page image.
+That kind of update costs 176 bytes of log when the page has already been imaged since the last checkpoint and 8,336 bytes on the first touch. In the records above the `HOT_UPDATE` is 71 bytes and the commit record is 34. The big one is the `PRUNE` record, carrying an 8,196-byte page image.
 
 Log volume also shows what an extra index costs. On the three-index table from section 4, a HOT update of a non-indexed column wrote 425 bytes of log per update, and changing the indexed `email` column wrote 784 bytes, since the new index entries have to be logged as well.
 
-So more frequent checkpoints mean more log, because every checkpoint restarts the "first touch" clock for every page. With checkpoints every 30 seconds, a busy page gets a full image roughly twice a minute, and with checkpoints every 15 minutes, once. `checkpoint_timeout` (default 5 minutes) and `max_wal_size` (default 1 GB) trade log volume and I/O smoothness against recovery time after a crash.
+More frequent checkpoints mean more log, because every checkpoint restarts the "first touch" clock for every page. With checkpoints every 30 seconds a busy page gets a full image roughly twice a minute, and with checkpoints every 15 minutes, once. `checkpoint_timeout` (default 5 minutes) and `max_wal_size` (default 1 GB) trade log volume and I/O smoothness against recovery time after a crash.
 
 <Callout label="Common mistake" kind="warn">
 Turning off `full_page_writes` to cut log volume. It's only safe on storage that guarantees atomic 8 KB writes, like ZFS. On anything else, a crash at the wrong moment leaves a corrupted page that replay can't repair, and you won't know until you read it.
 </Callout>
 
-The log describes every change to every page, completely. That makes it more than a recovery tool, because anything that can replay it can reproduce the database.
+Because the log describes every change to every page, it's more than a recovery tool. Anything that can replay it can reproduce the database.
 
 </Sub>
 
@@ -893,7 +856,7 @@ The log describes every change to every page, completely. That makes it more tha
 
 <Sub n="9.1" title="Streaming replication">
 
-If replaying the log after a crash rebuilds the database, replaying it on another machine builds a second copy. That's all Postgres's built-in replication is, and because it copies changes to pages, it's called **physical replication**. The server taking writes is the **primary**. A **standby** starts from a copy of the primary's files made with `pg_basebackup`, then connects to the primary and streams the log as it's written. On the primary a process called the **walsender** reads new log and sends it. On the standby the **walreceiver** writes what arrives, and the startup process, the same process that replays the log after a crash, applies it to the standby's pages.
+If replaying the log after a crash rebuilds the database, replaying it on another machine builds a second copy. That's all Postgres's built-in replication is. Because it copies changes to pages, it's called **physical replication**. The server taking writes is the **primary**. A **standby** starts from a copy of the primary's files made with `pg_basebackup`, then connects to the primary and streams the log as it's written. On the primary a process called the **walsender** reads new log and sends it. On the standby the **walreceiver** writes what arrives, and the startup process, the same one that replays the log after a crash, applies it to the standby's pages.
 
 By default the primary tells the client a commit succeeded as soon as its own log is flushed, without waiting for any standby. You can name a standby as **synchronous**, and then the primary holds each commit until that standby confirms it has the log. The diagram shows that case.
 
@@ -913,7 +876,7 @@ By default the primary tells the client a commit succeeded as soon as its own lo
 
 <Why>Why can't a physical standby replicate one table, or run a newer major version?</Why>
 
-Because log records say things like "put these bytes at offset 4 of block 0 of relation 16531". They describe pages, not rows, so the standby has to be a byte-for-byte copy of the whole cluster, meaning every database one server holds, on the same major version. **Logical replication** (`CREATE PUBLICATION` and `CREATE SUBSCRIPTION`) decodes the log into row changes instead. That's how you replicate a subset of tables or cross versions for an upgrade.
+Log records say things like "put these bytes at offset 4 of block 0 of relation 16531". They describe pages, not rows, so the standby has to be a byte-for-byte copy of the whole cluster, meaning every database one server holds, on the same major version. **Logical replication** (`CREATE PUBLICATION` and `CREATE SUBSCRIPTION`) decodes the log into row changes instead. That's how you replicate a subset of tables, or cross versions for an upgrade.
 
 </Sub>
 
@@ -923,13 +886,13 @@ In that sequence the primary held the client's `COMMIT` until the standby answer
 
 | `synchronous_commit` | The commit waits until… | Survives |
 |---|---|---|
-| `off` | Nothing: WAL is flushed shortly after | A crash can lose the last few hundred milliseconds of commits (up to 3 × `wal_writer_delay`, 200 ms by default), without corrupting anything |
+| `off` | Nothing: WAL is flushed shortly after | A crash can lose the last few hundred milliseconds of commits (up to three times `wal_writer_delay`, which is 600 ms with the default 200 ms), without corrupting anything |
 | `local` | Local WAL is fsynced | A primary crash, not the loss of the primary's disk |
 | `remote_write` | The standby has written the WAL to its OS | A primary loss, unless the standby's OS also crashes |
 | `on` | The standby has fsynced it | Loss of either machine |
 | `remote_apply` | The standby has replayed it | Loss of either machine, and reads on the standby see the write |
 
-Each step down the table waits for one more thing, and the latency shows it. These runs used `pgbench` with one client doing single-row inserts, and the primary and standby on the same host, so there is no network delay in them:
+Each step down the table waits for one more thing, and the latency shows it. These are mean commit latencies from `pgbench` with one client doing single-row inserts, with the primary and standby on the same host, so there's no network delay in them:
 
 <Compare
   cols={["Configuration", "Mean commit latency", "vs async on"]}
@@ -943,19 +906,17 @@ Each step down the table waits for one more thing, and the latency shows it. The
   ]}
 />
 
-Each figure is pgbench's mean latency, taking the median of three runs of 3,000 transactions, and the exact values depend on the disks. Across a real network, add roughly one round trip to every row from `remote_write` down.
+Exact values depend on the disks. Across a real network, add roughly one round trip to every row from `remote_write` down.
 
-<Callout label="Design implication">
-Postgres's default replication is asynchronous, so a failover can lose acknowledged commits, exactly like the Redis case in chapter 22. If you need zero loss, you pay a network round trip plus a remote fsync per commit, and a synchronous standby that goes down stops your commits unless you list more than one (`ANY 1 (a, b)`).
-</Callout>
+Default replication is asynchronous, so a failover can lose acknowledged commits, just like the Redis case in chapter 22. Zero loss costs a network round trip plus a remote fsync per commit, and a synchronous standby that goes down stops your commits unless you list more than one (`ANY 1 (a, b)`).
 
 </Sub>
 
 <Sub n="9.3" title="Replication slots, and the disk that fills">
 
-A standby can fall behind: its network drops or it restarts. A primary normally recycles its log segments, which are 16 MB files, after a checkpoint, so a standby that was away too long can find the log it needs already gone. That's what happened at GitLab in January 2017: "the replication failed as WAL segments needed by the secondary were already removed from the primary" ([postmortem](https://about.gitlab.com/blog/2017/02/10/postmortem-of-database-outage-of-january-31/)).
+A standby can fall behind when its network drops or it restarts. A primary recycles its 16 MB log segments after a checkpoint, so a standby that's away too long can find the log it needs already gone. That's what happened at GitLab in January 2017: "the replication failed as WAL segments needed by the secondary were already removed from the primary" ([postmortem](https://about.gitlab.com/blog/2017/02/10/postmortem-of-database-outage-of-january-31/)).
 
-A **replication slot** fixes that by making the primary keep every segment the consumer hasn't confirmed. It also means a consumer that disappears makes the primary keep log forever. This run loads a million rows twice into a primary with `max_wal_size = 64MB`, once with no slot and once with an unused slot, and measures the `pg_wal` directory each time.
+A **replication slot** fixes that by making the primary keep every segment the consumer hasn't confirmed. If the consumer disappears, the primary keeps log forever. This run loads a million rows twice into a primary with `max_wal_size = 64MB`, once with no slot and once with an unused slot, and checks the size of the `pg_wal` directory each time.
 
 <TryIt what="The same load, with and without an unused slot" lang="shell" toolchain="PostgreSQL 16.15, max_wal_size = 64MB">
 ```shell
@@ -983,19 +944,19 @@ After the slot was dropped, the next load left `pg_wal` at 64 MB again. The
 </Output>
 </TryIt>
 
-With no slot, the log directory stayed at its 64 MB limit. With a slot that nobody reads, it grew to 272 MB and the slot reports 253 MB retained, and it would keep growing with every write until the disk filled.
+With no slot the log directory stayed at its 64 MB limit. With a slot nobody reads it grew to 272 MB, and it would keep growing with every write until the disk filled.
 
-`max_slot_wal_keep_size` (Postgres 13, default `-1`, unlimited) puts a cap on it: past the cap, Postgres gives up on the slot instead of letting the disk fill. Slots also hold the horizon from section 5.3 if they carry `xmin` or `catalog_xmin`, so a dead logical slot blocks vacuum as well.
+`max_slot_wal_keep_size` (Postgres 13, default `-1`, unlimited) caps it: past the cap, Postgres gives up on the slot instead of letting the disk fill. Slots also hold the horizon from section 5.3 if they carry `xmin` or `catalog_xmin`, so a dead logical slot blocks vacuum as well.
 
 </Sub>
 
 <Sub n="9.4" title="Queries on a standby">
 
-A standby that answers read queries while it replays the log is called a **hot standby**, and those reads can conflict with what replay has to do.
+A standby that answers read queries while it replays the log is called a **hot standby**, and those reads can collide with what replay has to do.
 
 <Why>Why does the primary's vacuum cancel a query on the replica?</Why>
 
-Because the standby's pages are copies of the primary's. When vacuum on the primary removes dead versions, the log tells the standby to remove them too, even if a long query on the standby still needs them. The standby waits up to `max_standby_streaming_delay` (30 s by default) and then cancels the query.
+A standby's pages are copies of the primary's. When vacuum on the primary removes dead versions, the log tells the standby to remove them too, even if a long query on the standby still needs them. The standby waits up to `max_standby_streaming_delay` (30 s by default) and then cancels the query.
 
 <TryIt what="A REPEATABLE READ query on the standby while the primary deletes and vacuums" lang="shell" toolchain="PostgreSQL 16.15, hot_standby_feedback = off">
 ```shell
@@ -1014,13 +975,7 @@ standby query ended after 30 s
 </Output>
 </TryIt>
 
-The standby query held a snapshot, the primary removed versions that snapshot needed, and after 30 seconds of conflict the standby gave up on the query. You can pick where the pain goes, but not remove it:
-
-| Choice | Effect on standby queries | Effect on the primary |
-|---|---|---|
-| `max_standby_streaming_delay = 30s` (default) | Cancelled after 30 s of conflict | None; the standby's replay lags by up to 30 s |
-| A larger delay, or `-1` | Rarely cancelled | Replica lag grows, so failover loses more and reads are staler |
-| `hot_standby_feedback = on` | Not cancelled for this reason | Standby's oldest snapshot holds back vacuum on the primary (section 5.3) |
+The standby query held a snapshot, the primary removed versions it needed, and after 30 seconds of conflict the standby gave up on the query. You can pick where the pain goes, and that's about all. With the default 30-second delay, queries get cancelled and replay lags by at most 30 seconds. A larger delay, or `-1`, means queries are rarely cancelled, but replica lag grows, so a failover loses more and reads get staler. `hot_standby_feedback = on` stops the cancellations without touching the delay, and the price is that the standby's oldest snapshot now holds back vacuum on the primary (section 5.3).
 
 </Sub>
 
@@ -1061,62 +1016,18 @@ select application_name, state, sync_state, sent_lsn, write_lsn, flush_lsn,
 from pg_stat_replication;
 ```
 
-</Sub>
-
-<Sub n="10.2" title="Rules that hold up">
-
-1. **Find the horizon before you tune vacuum.** If vacuum reports rows as "dead but not yet removable", look for the oldest `backend_xmin`, an `idle in transaction` session, an unused slot or a prepared transaction. Set `idle_in_transaction_session_timeout`.
-2. **Alert on `age(datfrozenxid)` long before 200 million.** The forced vacuum and the stop at 3 million before the limit are days away at most.
-3. **Tune autovacuum per table for the big, busy ones.** Lower `autovacuum_vacuum_scale_factor` to 0.01 or less, and raise the cost limit if the disks have headroom.
-4. **Index only what you query by.** Every index can switch HOT off, and costs an entry on every non-HOT update. Check `n_tup_hot_upd`.
-5. **Don't keep a large, frequently rewritten document in one column.** Give the field that changes its own column.
-6. **Leave `full_page_writes` on** unless your storage guarantees atomic 8 KB writes.
-7. **Drop replication slots nobody reads,** and set `max_slot_wal_keep_size`.
-
-</Sub>
-
-<Sub n="10.3" title="What you trade for what">
-
-| You get | You pay | When the bill arrives |
-|---|---|---|
-| Readers and writers that never block each other (MVCC) | Dead versions stay in the table until vacuum removes them | As bloat, and as a table that won't shrink |
-| `UPDATE` without touching indexes (HOT) | Spare room on each page, and no index on a column that changes | As a low `n_tup_hot_upd` ratio |
-| 32-bit transaction ids in every header | Freezing, so vacuum can never be optional | As a database that refuses writes |
-| Big values out of the page (TOAST) | A separate table, and a rewrite of the whole value when it changes | As log volume and TOAST growth on a changing `jsonb` |
-| A commit that survives a crash (WAL) | One log flush per commit, and full-page images after each checkpoint | As commit latency and log volume spikes |
-| A copy that can take over (replication) | Latency for every synchronous step, and log kept for slots | As slower commits, or a full disk |
-
-</Sub>
-
-<Sub n="10.4" title="Symptom, cause, fix">
-
-| Symptom | Likely cause | Fix |
-|---|---|---|
-| Table far bigger than its rows | Bloat from updates vacuum couldn't keep up with, or a bulk `UPDATE` | Fix the cause first, then `pg_repack` or `VACUUM FULL` |
-| `VACUUM VERBOSE`: "dead but not yet removable" | Old snapshot, `idle in transaction`, slot or prepared xact | Find the oldest `backend_xmin` and end it |
-| Low `n_tup_hot_upd` ratio on a hot table | An index on a frequently changed column, or full pages | Drop or narrow the index; lower `fillfactor` |
-| `WARNING: must be vacuumed within N transactions` | Freezing fell behind, often behind a stuck horizon | Clear the horizon, then `VACUUM (FREEZE, VERBOSE)` the oldest tables |
-| Writes rejected: "not accepting commands to avoid wraparound" | The same, 37 million transactions later | Follow the error's hint; this is the Sentry and Mandrill outage |
-| `pg_wal` filling the disk | Inactive replication slot, or failing `archive_command` | Drop the slot or fix archiving; set `max_slot_wal_keep_size` |
-| WAL volume spikes after each checkpoint | Full-page writes | Longer `checkpoint_timeout`, larger `max_wal_size` |
-| "canceling statement due to conflict with recovery" | Replay removed versions a standby query needed | Raise `max_standby_streaming_delay`, or `hot_standby_feedback` with care |
-| Commits slow after adding a replica | Synchronous replication waiting on the network | `remote_write`, or async with accepted loss |
+If you remember one habit, make it looking for the oldest `backend_xmin` before you touch any vacuum setting.
 
 </Sub>
 
 <SectionHeading n="11" id="summary">Summary</SectionHeading>
 
-1. **A table is a heap of 8 KB pages.** Each page holds a header, line pointers and tuples, and a row's address, its ctid, is a page number and a slot number.
-2. **Postgres never updates in place.** An `UPDATE` writes a new version and stamps the old one's `xmax`, which is why account 1 left three versions on page 0 after two updates.
-3. **Every tuple carries a 24-byte header.** For narrow rows it's most of the storage.
-4. **MVCC lets each query read the versions its snapshot allows.** Readers and writers never block each other, and the price is the old versions.
-5. **HOT avoids index writes** when no indexed column changes and the page has room. An index on a busy column switches it off.
-6. **Vacuum removes versions no snapshot can see,** and one old snapshot stops it in every table of its database. A bulk `UPDATE` doubles a table, while random single-row updates barely grow it, thanks to page pruning.
-7. **`VACUUM` frees space for reuse, not for the OS.** Only a rewrite shrinks the file.
-8. **Transaction ids are 32 bits on a circle.** Freezing is mandatory, and the database stops writes about 3 million ids before data would be lost.
-9. **Values move to TOAST above 2,032 bytes a tuple,** in chunks of at most 1,996 bytes, compressed first.
-10. **WAL is what makes a commit durable.** The log record reaches disk before the page, and full-page writes after each checkpoint are much of its volume.
-11. **Replication is shipping the WAL.** `synchronous_commit` picks how much latency you trade for how much loss, and an unused slot can fill your disk.
+1. **Postgres never updates in place.** A table is a heap of 8 KB pages, and an `UPDATE` writes a new version with its own ctid and stamps the old one's `xmax`. That's why account 1 left three versions on page 0 after two updates.
+2. **MVCC lets each query read the versions its snapshot allows,** so readers and writers never block each other. The price is a 24-byte header on every version and a pile of old versions.
+3. **HOT avoids index writes** when no indexed column changes and the page has room, and an index on a busy column switches it off.
+4. **Vacuum removes versions no snapshot can see.** One old snapshot stops it in every table of its database, and it frees space for reuse, not for the OS.
+5. **Transaction ids are 32 bits on a circle.** Freezing is mandatory, and the database stops writes about 3 million ids before data would be lost, as Sentry and Mandrill found out.
+6. **The WAL makes a commit durable and feeds replication.** The log record reaches disk before the page, `synchronous_commit` picks how much latency you trade for how much loss, and an unused slot can fill your disk. Values over 2,032 bytes a tuple move to TOAST.
 
 <SectionHeading n="12" id="build">Build this</SectionHeading>
 
@@ -1133,7 +1044,7 @@ A new row version is written, usually on the same page if there's room, and the 
 </QA>
 
 <QA level="beginner" q="Why does Postgres need VACUUM at all?">
-Because MVCC leaves dead row versions behind after every update and delete, and something has to reclaim their space. Vacuum also freezes old tuples so the 32-bit transaction id counter can wrap safely, and maintains the visibility map, which lets some queries be answered from an index alone.
+MVCC leaves dead row versions behind after every update and delete, and something has to reclaim their space. Vacuum also freezes old tuples so the 32-bit transaction id counter can wrap safely, and it maintains the visibility map, which lets some queries be answered from an index alone.
 </QA>
 
 <QA level="intermediate" q="What's a HOT update, and when can't you get one?">
@@ -1141,7 +1052,7 @@ A heap-only tuple update puts the new version on the same page and writes no ind
 </QA>
 
 <QA level="intermediate" q="Autovacuum is running but the table keeps growing. What do you check?">
-First `VACUUM VERBOSE` on the table: if it reports rows "dead but not yet removable", something holds the horizon. Check `backend_xmin` in `pg_stat_activity` for long or `idle in transaction` sessions, replication slots, `hot_standby_feedback` on replicas, and prepared transactions. If rows *are* removable, autovacuum is too slow: lower the table's scale factor and raise the cost limit.
+First `VACUUM VERBOSE` on the table: if it reports rows "dead but not yet removable", something holds the horizon. Check `backend_xmin` in `pg_stat_activity` for long or `idle in transaction` sessions, replication slots, `hot_standby_feedback` on replicas, and prepared transactions. If rows *are* removable, autovacuum is too slow, so lower the table's scale factor and raise the cost limit.
 </QA>
 
 <QA level="intermediate" q="What's the trade-off in synchronous_commit?">
