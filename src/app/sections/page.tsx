@@ -14,7 +14,7 @@ export const metadata: Metadata = pageMeta(
 
 const DOT: Record<string, string> = {
   machine: "bg-machine", os: "bg-os", conc: "bg-conc", data: "bg-data",
-  dist: "bg-dist", cloud: "bg-cloud", ops: "bg-ops", cases: "bg-cases", chips: "bg-chips", lab: "bg-lab",
+  dist: "bg-dist", cloud: "bg-cloud", ops: "bg-ops", cases: "bg-cases", chips: "bg-chips", aws: "bg-aws", lab: "bg-lab",
 };
 
 export default function SectionsPage() {

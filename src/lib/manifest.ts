@@ -34,6 +34,7 @@ export interface Group {
 const GROUP_COLOUR: Record<string, string> = {
   "the-machine": "machine",
   chips: "chips",
+  "aws-cloud": "aws",
   "the-operating-system": "os",
   concurrency: "conc",
   "data-storage-engines": "data",
@@ -55,7 +56,10 @@ export const allPages: Page[] = groups.flatMap((g) => g.pages);
 export const topics: Page[] = allPages.filter((p) => p.kind === "topic");
 /** Chips chapters have their own route, format and reading order (/chips). */
 export const isChip = (p: Page) => p.groupSlug === "chips";
-export const sysTopics: Page[] = topics.filter((p) => !isChip(p));
+export const isAws = (p: Page) => p.groupSlug === "aws-cloud";
+/** Parts whose pages live at their own address, not /topics. */
+export const ownRoute = (p: Page) => isChip(p) || isAws(p);
+export const sysTopics: Page[] = topics.filter((p) => !ownRoute(p));
 export const labs: Page[] = allPages.filter((p) => p.kind === "lab");
 export const livePages: Page[] = allPages.filter((p) => p.status === "live");
 
@@ -75,7 +79,7 @@ export function colourOf(page: Page): string {
  *  excluded so a chapter's "next" is always another chapter. */
 export function neighbours(slug: string): { prev?: Page; next?: Page } {
   const self = pageBySlug(slug);
-  const list = topics.filter((p) => self && isChip(p) === isChip(self));
+  const list = topics.filter((p) => self && (ownRoute(self) ? p.groupSlug === self.groupSlug : !ownRoute(p)));
   const i = list.findIndex((p) => p.slug === slug);
   if (i === -1) return {};
   return { prev: list[i - 1], next: list[i + 1] };

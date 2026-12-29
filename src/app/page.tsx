@@ -14,15 +14,15 @@ import { cn } from "@/lib/utils";
 
 const TINT: Record<string, string> = {
   machine: "from-machine/15", os: "from-os/15", conc: "from-conc/15", data: "from-data/15",
-  dist: "from-dist/15", cloud: "from-cloud/15", ops: "from-ops/15", chips: "from-chips/15", lab: "from-lab/15",
+  dist: "from-dist/15", cloud: "from-cloud/15", ops: "from-ops/15", chips: "from-chips/15", aws: "from-aws/15", lab: "from-lab/15",
 };
 const DOT: Record<string, string> = {
   machine: "bg-machine", os: "bg-os", conc: "bg-conc", data: "bg-data",
-  dist: "bg-dist", cloud: "bg-cloud", ops: "bg-ops", cases: "bg-cases", chips: "bg-chips", lab: "bg-lab",
+  dist: "bg-dist", cloud: "bg-cloud", ops: "bg-ops", cases: "bg-cases", chips: "bg-chips", aws: "bg-aws", lab: "bg-lab",
 };
 const TEXT: Record<string, string> = {
   machine: "text-machine", os: "text-os", conc: "text-conc", data: "text-data",
-  dist: "text-dist", cloud: "text-cloud", ops: "text-ops", cases: "text-cases", chips: "text-chips", lab: "text-lab",
+  dist: "text-dist", cloud: "text-cloud", ops: "text-ops", cases: "text-cases", chips: "text-chips", aws: "text-aws", lab: "text-lab",
 };
 
 /* A path through the book for someone who doesn't know where to start. */

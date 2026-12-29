@@ -11,7 +11,7 @@ import { SectionHeading } from "@/components/section";
 import { StubNote } from "@/components/content";
 import { Mdx } from "@/components/mdx";
 import { readDoc, outlineOf } from "@/lib/mdx";
-import { sysTopics, isChip, pageBySlug, neighbours, colourOf } from "@/lib/manifest";
+import { sysTopics, ownRoute, pageBySlug, neighbours, colourOf } from "@/lib/manifest";
 import { shapeOf } from "@/lib/spine";
 import { Notes } from "@/components/notes/notes";
 import { JsonLd } from "@/components/json-ld";
@@ -45,7 +45,7 @@ export async function generateMetadata({
 export default async function TopicPage({ params }: { params: Promise<{ slug: string }> }) {
   const { slug } = await params;
   const page = pageBySlug(slug);
-  if (!page || page.kind !== "topic" || isChip(page)) notFound();
+  if (!page || page.kind !== "topic" || ownRoute(page)) notFound();
 
   const doc = readDoc("chapters", slug);
 
