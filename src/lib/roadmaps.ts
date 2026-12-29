@@ -56,13 +56,13 @@ export const ROUTES: Route[] = [
         goal: "Predict when the same loop runs 10× slower, and say whether it's the branch predictor or the cache.",
         read: [
           { slug: "01-cpu-architecture", parts: [
-            { id: "time-your-cpu", label: "§01 How fast is one core?" },
+            { id: "time-your-cpu", label: "§01 One instruction at a time" },
             { id: "pipeline", label: "§02 The pipeline" },
             { id: "branch-prediction", label: "§03 Branch prediction" },
             { id: "ilp", label: "§04 Independent work" },
           ] },
           { slug: "02-memory-hierarchy", parts: [
-            { id: "time-a-load", label: "§01 Timing the loop" },
+            { id: "time-a-load", label: "§01 The cost of one read" },
             { id: "why-caches", label: "§02 Why caches" },
             { id: "lines", label: "§03 Cache lines" },
             { id: "curve", label: "§05 The whole curve" },
