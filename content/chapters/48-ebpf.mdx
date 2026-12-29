@@ -1,1128 +1,1213 @@
 ---
 title: "eBPF: Running Your Code in the Kernel"
-dek: "In July 2024 a security update crashed millions of machines because its code ran inside the kernel. Linux lets you run your own code there too, but only after the kernel has proved it can't misbehave. You'll start with a one-line counter, watch the kernel check and compile it, grow it into a packet filter, and see what it costs each time it fires."
-readingTime: "~45 min"
+dek: "You want to know how long each file read of a web shop takes, and no counter on the machine can tell you. We'll design a way to put a small program of your own into the running kernel to measure it, and see how the kernel makes sure that the program can't damage it."
+readingTime: "~30 min"
 level: "Intermediate"
-versions: "Linux 6.10 (aarch64) for the measurements · bpftrace 0.20.2 · clang 18 · bpftool 7.4"
-prereqs: "a terminal, Docker installed; syscalls (chapter 07) and the Linux network stack (chapter 10) help"
-updated: "2026-12-04"
+versions: "Linux 6.12. Output is from an ARM64 virtual machine with Debian 13, clang 19, bpftool 7.5 and bpftrace 0.23"
+prereqs: "chapter 07 (system calls, user mode and kernel mode) and the page cache from chapter 08, and you can read a little C and Python"
+updated: "2026-12-29"
 ---
 
-On 19 July 2024 a security vendor pushed a routine content update, a data file called Channel File 291, to its customers' Windows machines. The code that read the file expected 20 input fields and got 21. The extra one sent it past the end of an array, and because that code ran inside the Windows kernel, the machine went down with it. Microsoft estimated that about 8.5 million computers crashed, and many of them kept crashing on every reboot.
+You run a small web shop on one Linux machine. Each product page shows a picture, and the shop reads that picture from a file. Most pages appear at once, but customers complain that some take a moment longer. You suspect the disk.
 
-Security tools go into the kernel because it's the only place that sees everything. The **kernel** is the core of the operating system, the one part that can touch all of memory, every device and every other program. A tool that wants to watch every file open or network connection has to be there when the kernel handles it. But nothing sits underneath the kernel to catch a mistake. An ordinary program that follows a bad pointer crashes alone, and a bad pointer in the kernel stops the machine.
+So you have one question: how long does each `read` of the shop take? The machine has many counters, and they give you totals and averages. But if 99 reads take almost no time and one waits for the disk, the average still looks fine.
 
-Linux offers another route, and you can try it in one line. Say a server has gone slow and you suspect something is opening files at a ridiculous rate. You type one command, wait two seconds, and get a table of every program's name and how many times it asked to open a file. Nothing was restarted or rebuilt. To count every open on the machine, that line put a small program of yours inside the kernel, which should sound alarming after the last paragraph.
+The kernel is there when each read begins and when it ends, so it could measure the time. It has no code that keeps these times for you. In this chapter we'll design a way to add such code to a kernel that is already running. The first version slows the shop down, and the second can stop the whole machine. Each fix leads to the next version. The result is called **eBPF**. At the end we'll look at a mistake in it from 2020, which let an ordinary user take over a machine.
 
-The system behind it is called **eBPF**. Linux accepts only small programs in a restricted form, examines each one before it runs, and refuses any it can't prove safe. So how can the kernel run a program you hand it, while it's running, and still be sure it can't crash? We'll start with the counter, grow it into a packet filter (where the checking gets hard), and finish with what it costs each time it fires and what "safe" leaves out.
+<SectionHeading n="01" id="strace">Version 1: stop the shop at every read</SectionHeading>
 
-<SectionHeading n="01" id="one-liner">A counter in the kernel</SectionHeading>
+<Sub n="1.1" title="A test shop">
 
-<Sub n="1.1" title="Running one line">
+All output in this chapter comes from Linux 6.12 with Debian 13, in a small virtual machine on a Mac with an ARM processor. To follow along on Debian, first install the packages `strace`, `gcc`, `clang`, `llvm`, `libbpf-dev`, `bpftool` and `bpftrace`.
 
-You need a Linux kernel for this. On a Mac or Windows laptop, Docker Desktop supplies one, a small Linux virtual machine whose kernel every container shares. Docker starts a throwaway Ubuntu container (`--rm` deletes it afterwards), and `--privileged` lets it load programs into the kernel, which an ordinary container can't. Inside, `apt-get install bpftrace` installs **bpftrace**, a tool that turns a one-line description into a kernel program, and `mount -t tracefs none /sys/kernel/tracing` makes the kernel's tracing files visible so bpftrace can find where to attach. The last command is the one we care about, and it has three parts:
+We need a shop to measure. This one has no customers. It asks itself for pictures as fast as it can, so any extra cost of a read becomes visible.
 
-- `tracepoint:syscalls:sys_enter_openat` names a moment: the instant any process begins an `openat` call. A **system call** (syscall) is how a program asks the kernel to do something it can't do itself, and `openat` opens a file. Chapter 07 covers how a syscall works.
-- `{ @[comm] = count(); }` says what to do at that moment. `comm` is the name of the process making the call, `@[comm]` is a table indexed by that name, and `count()` adds one to that name's row.
-- `interval:s:2 { exit(); }` stops after two seconds, and bpftrace prints its tables on the way out.
+```python
+# shop.py: reads one picture for each request, as fast as it can
+import os, random, time
 
-With root on a Linux machine you can skip Docker and run the `bpftrace -e` part with `sudo`.
+os.makedirs("pics", exist_ok=True)
+names = [f"pics/p{i}.jpg" for i in range(100)]
+names += [f"pics/old{i}.jpg" for i in range(100)]
+for name in names:
+    with open(name, "wb") as f:
+        f.write(os.urandom(4096))
+        os.fsync(f.fileno())
+```
 
-<TryIt what="Install bpftrace and count openat() calls per process for two seconds" lang="shell" toolchain="bpftrace 0.20.2">
+```python
+count, since = 0, time.time()
+while True:
+    old = count % 100 == 99            # every 100th request
+    name = random.choice(names[100:] if old else names[:100])
+    fd = os.open(name, os.O_RDONLY)
+    if old:                            # nobody asked for it lately
+        os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+    os.read(fd, 4096)
+    os.close(fd)
+    count += 1
+    if count % 500_000 == 0:
+        now = time.time()
+        print(f"{500_000 / (now - since):,.0f} requests a second",
+              flush=True)
+        since = now
+```
+
+Both blocks belong in one file, `shop.py`. The first creates 200 small pictures. The second reads a popular one 99 times out of 100, and those stay in the kernel's [page cache](/topics/08-filesystems#page-cache) in memory. Every 100th request is for an old product. The shop first tells the kernel to drop its copy of that picture, so the read has to wait for the disk.
+
+Use a test machine and a new folder on a real disk. (On many systems `/tmp` is kept in memory.) Start the shop in one terminal and leave it running:
+
 ```shell
-docker run --rm --privileged ubuntu:24.04 sh -c '
-  apt-get update -qq && apt-get install -y -qq bpftrace
-  mount -t tracefs none /sys/kernel/tracing
-  bpftrace -e "tracepoint:syscalls:sys_enter_openat { @[comm] = count(); }
-               interval:s:2 { exit(); }"'
+$ python3 shop.py
+599,002 requests a second
+603,059 requests a second
 ```
-<Output>
-```
-Attaching 2 probes...
-
-@[bpftrace]: 1
-@[dockerd]: 2
-@[init]: 2
-@[containerd]: 15
-@[containerd-shim]: 42
-```
-</Output>
-</TryIt>
-
-After `Attaching 2 probes...` (the counter and the timer) comes the table the program built, smallest count first. Here the container runtime's shim opened files 42 times, `containerd` 15 times, and `bpftrace` itself once. Your table will list different processes and counts.
 
 </Sub>
 
-<Sub n="1.2" title="What the kernel did with the line">
+<Sub n="1.2" title="What strace does to it">
 
-That single line became a small program with three pieces, and we'll use their names for the rest of the chapter. The **program** is the logic: find the name of the calling process, add one to its row. The **hook** is the moment the kernel runs it, here the start of every `openat`. The **map** is the table the program updates. It lives in kernel memory, so its contents survive from one `openat` to the next, and bpftrace can read it from outside when the two seconds are up.
+[Chapter 07](/topics/07-syscalls-kernel-boundary#operating) used `strace` to see the system calls of a program. With `-T` it also prints how long each one took. In a second terminal, let it watch the shop's reads for 5 seconds, and then count the times it wrote down:
 
-Your shell and your editor run in a walled-off area the kernel gives them, called **user space**. They can't touch the kernel's memory, so to open a file they make a syscall and wait. Here's one `openat` call on its way to the table you saw:
+```shell
+$ SHOP=$(pgrep -f shop.py)
+$ sudo timeout 5 strace -T -o trace.txt -e trace=read -p $SHOP
+strace: Process 247460 attached
+strace: Process 247460 detached
+$ grep -o '<0.*>' trace.txt | sort | uniq -c | sort -rn | head -4
+  17968 <0.000015>
+   8366 <0.000019>
+   5883 <0.000017>
+   4806 <0.000016>
+```
+
+Most reads seem to take 15 to 19 microseconds. `trace.txt` has 44,942 of them for 5 seconds, so the shop answered about 9,000 requests a second. Without `strace` it answers 600,000. This is what happens during one read:
+
+<StepSequence
+  title="One read of the shop while strace watches"
+  actors={["shop", "kernel", "strace"]}
+  messages={[
+    { from: 0, to: 1, label: "read()", note: "The shop asks for a picture. The kernel sees that this process is being watched and stops it before the read begins." },
+    { from: 1, to: 2, label: "it stopped", note: "The kernel wakes `strace`, which notes the time." },
+    { from: 2, to: 1, label: "continue", note: "`strace` lets the shop go on. The kernel now does the read. From the page cache this takes less than 1 microsecond." },
+    { from: 1, to: 2, label: "it stopped", note: "At the end the kernel stops the shop again. `strace` notes the time and calculates the difference." },
+    { from: 2, to: 1, label: "continue", note: "`strace` lets the shop go on once more." },
+    { from: 1, to: 0, label: "4,096 bytes", note: "The shop gets its picture." },
+  ]}
+/>
+
+Each read now needs several context switches, and most of the 15 microseconds is the time to go back and forth between the two programs. So we can't tell how long the read itself took.
+
+`strace` prints only the reads, but it stops the shop at every system call, so opening and closing the file are slow too. That is why one request takes about 110 microseconds, much more than the 15 of its read.
+
+Other tools don't stop the program. The `perf` tool from [chapter 06](/topics/06-processes-scheduling#operating) can write every event to a file, with its time. Recording the start and end of the shop's reads for 5 seconds cost the shop about 10% of its speed. It produced about 5 million records and a file of about 500 MB. We want 32 numbers at most, one for each range of times. The calculation should happen where the events are, inside the kernel, so that only the result has to leave it.
+
+</Sub>
+
+<SectionHeading n="02" id="module">Version 2: put our code into the kernel</SectionHeading>
+
+Linux can load extra code while it runs. A piece of such code is a **kernel module**, and most device drivers are modules. We could write one with two functions. The kernel calls the first when a read begins and the second when it ends.
+
+The second function calculates the time and counts it in an array `hist` with 32 slots of 8 bytes. Slot 0 counts reads that took less than 10 microseconds, slot 1 those from 10 to 20, and so on. The array ends at slot 31. Now one read has to wait for a busy disk and takes 800 microseconds.
 
 <Scene
-  title="One openat() call reaching the counter"
+  title="Two reads, counted by the module"
+  itemWidth={118}
   regions={[
-    { id: "proc", label: "A process", sub: "user space", col: 0, row: 0 },
-    { id: "kern", label: "Kernel: handling openat", sub: "the hook sits at its start", col: 1, row: 0, span: 2 },
-    { id: "prog", label: "Your program", sub: "the counter", col: 0, row: 1 },
-    { id: "map", label: "Map @", sub: "a table in kernel memory", col: 1, row: 1, span: 2 },
-    { id: "term", label: "Your terminal", sub: "bpftrace", col: 0, row: 2, span: 3 },
+    { id: "fn", label: "Our function", sub: "in the module", col: 0, row: 0, span: 2 },
+    { id: "hist", label: "Array hist", sub: "bytes 0 to 255", col: 0, row: 1 },
+    { id: "other", label: "Other data of the kernel", sub: "from byte 256", col: 1, row: 1 },
   ]}
-  itemWidth={132}
   frames={[
-    { caption: "`containerd-shim` is about to open a file, so it makes an `openat` call. The counter program is already loaded and attached to the hook at the start of `openat`. The map holds each name's count so far.",
+    { caption: "A read took 27 microseconds. That is slot 2, which is inside the array.",
       items: [
-        { id: "call", at: "proc", label: "openat()", sub: "containerd-shim", tone: "new" },
-        { id: "p", at: "prog", label: "count by name", sub: "attached" },
-        { id: "r1", at: "map", label: "containerd", sub: "15" },
-        { id: "r2", at: "map", label: "containerd-shim", sub: "41" },
-      ],
-      focus: ["proc"] },
-    { caption: "The call enters the kernel. Just before the kernel starts handling it, execution reaches the hook.",
-      change: [{ id: "call", at: "kern", tone: "accent" }], focus: ["kern"], arrow: { from: "proc", to: "kern", label: "syscall" } },
-    { caption: "The hook runs your program with the name of the calling process. It looks up the row for `containerd-shim`.",
-      change: [{ id: "p", tone: "accent" }], focus: ["prog"], arrow: { from: "kern", to: "prog", label: "hook fires" } },
-    { caption: "The program adds one to that row, 41 to 42, and returns.",
-      change: [{ id: "r2", sub: "42", tone: "new" }], focus: ["map"], arrow: { from: "prog", to: "map", label: "+1" } },
-    { caption: "The kernel carries on with the `openat` and gives the process its open file. Nothing changed except the program's own table.",
-      change: [{ id: "call", at: "proc", tone: "ok" }, { id: "p", tone: "default" }, { id: "r2", tone: "default" }], focus: ["proc"], arrow: { from: "kern", to: "proc", label: "file opened" } },
-    { caption: "Two seconds later bpftrace reads the whole map from user space and prints it. This is the table you saw in the experiment.",
-      add: [
-        { id: "t1", at: "term", label: "containerd", sub: "15", tone: "ok" },
-        { id: "t2", at: "term", label: "containerd-shim", sub: "42", tone: "ok" },
-      ],
-      focus: ["term"], arrow: { from: "map", to: "term", label: "read the map" } },
+        { id: "r", at: "fn", label: "27 us", sub: "slot 2", tone: "accent" },
+        { id: "h2", at: "hist", label: "slot 2", sub: "10", tone: "ok" },
+        { id: "h31", at: "hist", label: "slot 31", sub: "0" },
+        { id: "o", at: "other", label: "byte 640", sub: "some value" },
+      ], focus: ["hist"], arrow: { from: "fn", to: "hist", label: "+1" } },
+    { caption: "The next read took 800 microseconds. Slot 80 would begin at byte 80 × 8 = 640. The function adds 1 there, to a value that belongs to another part of the kernel.",
+      change: [{ id: "r", label: "800 us", sub: "slot 80", tone: "dirty" }, { id: "h2", tone: "default" }, { id: "o", sub: "changed", tone: "dirty" }],
+      focus: ["other"], arrow: { from: "fn", to: "other", label: "+1" } },
   ]}
 />
 
-The program added one to a table and returned, and the process that made the call never knew. What's odd is where it ran: inside the kernel, where a mistake can't be caught, and the kernel had never seen this program before you typed it. So why did it let the program in?
+In an ordinary program, a mistake like this can damage only the program's own memory. A module runs in kernel mode and shares its memory with the rest of the kernel. The changed value could be an address that the network code uses, and the machine may crash minutes later. A loop that never ends is as bad, because the core can then do nothing else.
 
-</Sub>
+A module also has to be compiled for the kernel version it is loaded into, so each kernel update needs a new build.
 
-<SectionHeading n="02" id="why-ebpf">Why the kernel can't just run your code</SectionHeading>
+<SectionHeading n="03" id="program">Version 3: a program that the kernel reads</SectionHeading>
 
-<Sub n="2.1" title="Two ways in, and what's wrong with each">
+The processor runs a module's instructions directly, and the kernel has no part in it. Suppose we give the kernel a program in a small language of its own instead. The kernel reads and carries out each instruction, and it can refuse a step that would do damage.
 
-When an ordinary program follows a bad pointer, the kernel stops that one program (you've seen it as a segmentation fault) and everything else carries on. Code inside the kernel gets no such protection. It can overwrite any memory on the machine, and a loop that never ends takes that CPU away from every other program. A bug there stops the whole machine, which is called a **kernel panic**.
+<Sub n="3.1" title="Our program">
 
-For a long time there were two ways to get new behaviour into a running Linux kernel, and each had a serious drawback. The third row is what we'd like.
+The program needs three things from the kernel:
 
-| Option | How it works | Problem |
-|---|---|---|
-| **Patch and rebuild** | Add a print statement to the kernel source, rebuild, reboot | Nobody does that on a production box for one question |
-| **Kernel module** | Your own code, loaded into the running kernel with full privilege | Fast and flexible, and one bad pointer crashes the whole machine |
-| **eBPF** | A restricted kind of program, proven safe before it runs, then compiled to machine code | Only what the kernel can prove |
+- **A hook** is a place in the kernel where a program can be attached. The kernel runs the program <Hover tip="There is a rare exception. If another tracing program is already running on the same core, the kernel skips ours for this event and counts a miss.">each time it gets there</Hover>. We'll use two, at the beginning and the end of the `read` system call. They are **tracepoints**, places that the kernel's authors marked for measuring.
+- **A map** is a table in kernel memory. A program's own variables are gone when it returns, so anything it wants to keep goes into a map. Programs in user mode can read a map too.
+- **A helper** is a kernel function that programs may call, for example to get the time.
 
-"Certain" is the hard word in that third row. We can't trust whoever wrote the program, and we can't test it against every possible input in advance.
-
-<Picture
-  src="/images/chapters/48-ebpf/kernel-without-ebpf.png"
-  alt="Diagram of user-space processes making syscalls into fixed kernel layers for storage and networking, with a configuration path through sysfs, netlink and procfs"
-  caption="The kernel as user space sees it without eBPF. A process can make syscalls and change settings through sysfs, netlink and procfs, but the code that handles a write or a packet is fixed. Changing it means a patch and a reboot, or a module."
-  credit="Image: the eBPF.io authors, CC BY 4.0, from ebpf.io"
-  href="https://ebpf.io/what-is-ebpf/"
-/>
-
-<Why>How can that be possible?</Why>
-
-The kernel never takes your machine code on trust. It accepts a small, restricted set of instructions, a **bytecode**: the instructions of a simple imaginary processor that no real CPU runs directly. Before running anything, it reads those instructions as data and works out whether the program could misbehave. Every memory access has to be to something the program may touch, and every path has to end. If the kernel can't prove both, it refuses to load the program. That checker is called the **verifier**, and the proof is feasible because the instruction set is small enough to reason about all of it.
-
-</Sub>
-
-<Sub n="2.2" title="Verifier, JIT, hooks and maps">
-
-You've met the program, the hook and the map. Two pieces are new. The **verifier** is the kernel's checker (it lives in `kernel/bpf/verifier.c`) and proves the program safe at load time. The **JIT**, a "just-in-time" compiler, turns a program the verifier accepted into real machine code once, also at load time, so it runs at native speed. A hook can be a syscall's entry, the start of almost any kernel function, or a packet arriving at a network card.
-
-Both happen at load time, not each time the program runs, so by the time the first `openat` arrives the safety work is done and the counter costs almost nothing.
-
-<Why>Can the verifier prove every path ends?</Why>
-
-In general, no. Deciding whether an arbitrary program halts is the halting problem, and no checker can answer it for every program. So the verifier plays safe: it accepts a program only if it can show the program ends, and refuses the rest, including some programs that would have been fine. For years it refused any loop at all. Since Linux 5.3 it accepts loops it can show are bounded, by following the program's paths one step at a time, and it gives up at a million steps. Section 5.4 counts the steps on a real loop.
-
-</Sub>
-
-<SectionHeading n="03" id="contract">What the check promises, and what it leaves out</SectionHeading>
-
-Our counter was handed over as bytecode, checked, compiled, then called at every `openat`. Passing the check earns a promise, and it's narrower than "this program is fine".
-
-<Sub n="3.1" title="Four promises">
-
-| Promise | What it means |
-|---|---|
-| **It won't touch memory it wasn't given** | Every read or write through a pointer is proven in bounds before the program ever runs, so nothing needs checking while it runs |
-| **It will terminate** | Every path through the program reaches `exit` within a bounded number of steps |
-| **It only calls what it's allowed to** | Each program type gets a fixed list of helper functions (functions the kernel offers to programs) and kernel functions, and nothing else |
-| **Types line up** | Using a packet pointer where a map value is expected, or leaking a kernel address into a map that a user without root can read, is rejected at load |
-
-All four guard the kernel's memory and its ability to keep running, and all four are checked once, at load time. Our counter passes easily, since it only fetches a name and updates its own table. Programs that read memory they didn't create, such as network packets, give the verifier real work, and section 5 follows one.
-
-</Sub>
-
-<Sub n="3.2" title="What 'safe' doesn't mean">
-
-<Callout label="Design implication">
-Safe means the kernel survives your program. Your *service* might not. An XDP program (a packet filter that runs at the network card, section 5) that returns `XDP_DROP` for everything passes the verifier and makes the machine unreachable. An LSM program (one that approves or denies actions such as opening a file) can deny every `open()`. Tetragon, a security tool built on eBPF, kills processes with `SIGKILL` from inside the kernel, on purpose. The verifier allows all of it.
-</Callout>
-
-Two more things fall outside the contract. One is bugs in the verifier itself: it's roughly 21,800 lines of C in 6.10, and when its reasoning about bounds is wrong it accepts a program that can read and write kernel memory. Then there are bugs in the kernel code a program calls. Section 6 covers both.
-
-The verifier can't be reading the C or the bpftrace line you wrote. It reads something lower-level, so let's see what a program is made of.
-
-</Sub>
-
-<SectionHeading n="04" id="pieces">What a program is made of</SectionHeading>
-
-<Sub n="4.1" title="Instructions and registers">
-
-What the verifier reads is bytecode. Every eBPF instruction is eight bytes long, laid out as in this struct, which has been the same since 2014:
-
-<SourceRead file="include/uapi/linux/bpf.h" repo="torvalds/linux" tag="v6.10" href="https://github.com/torvalds/linux/blob/v6.10/include/uapi/linux/bpf.h#L77">
+Here is what we want to run, written in C. Put the three blocks into one file, `readtime.bpf.c`, with an empty line between them. The first describes the data. `start` is a map from a thread to the time its read began, and the array `hist` becomes a map as well.
 
 ```c
-struct bpf_insn {
-	__u8	code;		/* opcode */
-	__u8	dst_reg:4;	/* dest register */
-	__u8	src_reg:4;	/* source register */
-	__s16	off;		/* signed offset */
-	__s32	imm;		/* signed immediate constant */
-};
+// readtime.bpf.c: count the shop's reads by how long they took
+#include <linux/bpf.h>
+#include <bpf/bpf_helpers.h>
+
+struct {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __uint(max_entries, 1024);
+    __type(key, __u32);       // a thread
+    __type(value, __u64);     // when its read began
+} start SEC(".maps");
+
+__u64 hist[32];               // one slot for each 10 us
 ```
 
-</SourceRead>
+`SEC(...)` tells the tool that loads the program what the next item is for. Here it names the hook. This function runs when a read begins:
 
-An instruction says what to do (`code`), which **registers** to work on, and carries a small offset and a constant. A register is one of a handful of named storage slots inside a processor, and instructions mostly take their inputs from registers and leave their results there. Four-bit register fields allow at most 16 registers, and eBPF uses 11.
+```c
+SEC("tracepoint/syscalls/sys_enter_read")
+int read_begins(void *ctx)
+{
+    __u64 id = bpf_get_current_pid_tgid();
+    if (id >> 32 != SHOP)     // some other program
+        return 0;
+    __u32 thread = id;
+    __u64 now = bpf_ktime_get_ns();
+    bpf_map_update_elem(&start, &thread, &now, BPF_ANY);
+    return 0;
+}
+```
 
-<Figure caption="One eBPF instruction. Four bits per register field is why there are at most 16 registers, and eBPF uses 11.">
-<MemoryLayout
-  unit="bits"
-  fields={[
-    { name: "code", bits: 8, note: "operation, e.g. 0xa5 = jump if less than a constant", accent: true },
-    { name: "dst", bits: 4, note: "r0–r10" },
-    { name: "src", bits: 4, note: "r0–r10" },
-    { name: "off", bits: 16, note: "jump distance or memory offset" },
-    { name: "imm", bits: 32, note: "constant; 64-bit constants take two slots" },
+The helper `bpf_get_current_pid_tgid` returns two numbers in one 64-bit value. The process number is in the upper 32 bits, so `id >> 32` gives it, and the lower 32 bits are the number of the thread. `bpf_ktime_get_ns` returns the time in nanoseconds.
+
+The second function runs when a read ends:
+
+```c
+SEC("tracepoint/syscalls/sys_exit_read")
+int read_ends(void *ctx)
+{
+    __u32 thread = bpf_get_current_pid_tgid();
+    __u64 *t0 = bpf_map_lookup_elem(&start, &thread);
+    if (!t0)
+        return 0;
+    __u64 slot = (bpf_ktime_get_ns() - *t0) / 10000;
+    if (slot > 31)
+        slot = 31;
+    hist[slot]++;
+    bpf_map_delete_elem(&start, &thread);
+    return 0;
+}
+
+char LICENSE[] SEC("license") = "GPL";
+```
+
+The last line is needed because the kernel offers some helpers only to programs with a GPL licence.
+
+<Scene
+  title="One slow read, from its beginning to its slot"
+  itemWidth={138}
+  regions={[
+    { id: "shop", label: "The shop", sub: "user mode", col: 0, row: 0 },
+    { id: "kern", label: "Kernel", sub: "doing the read", col: 1, row: 0, span: 2 },
+    { id: "start", label: "Map start", sub: "thread: time", col: 0, row: 1 },
+    { id: "hist", label: "Map hist", sub: "reads in each slot", col: 1, row: 1, span: 2 },
+  ]}
+  frames={[
+    { caption: "The shop, whose only thread has number 4120, is about to read an old picture. `hist` has counted some reads already.",
+      items: [
+        { id: "r", at: "shop", label: "read()", sub: "old46.jpg", tone: "new" },
+        { id: "h0", at: "hist", label: "slot 0", sub: "985" },
+        { id: "h2", at: "hist", label: "slot 2", sub: "9" },
+      ], focus: ["shop"] },
+    { caption: "The read enters the kernel and reaches the first hook. `read_begins` sees that this is the shop and stores the time, 5,000,000 ns.",
+      change: [{ id: "r", at: "kern", tone: "accent" }], add: [{ id: "s", at: "start", label: "4120", sub: "5,000,000", tone: "new" }],
+      focus: ["start"], arrow: { from: "kern", to: "start", label: "store time" } },
+    { caption: "The kernel does the read as usual. The picture isn't in memory, so the shop waits for the disk.",
+      change: [{ id: "r", sub: "waits for the disk", tone: "dim" }, { id: "s", tone: "default" }], focus: ["kern"] },
+    { caption: "The data is there, and the read reaches the second hook at 5,027,000 ns. `read_ends` looks up thread 4120 and finds the time it began.",
+      change: [{ id: "r", sub: "has its data", tone: "accent" }, { id: "s", tone: "accent" }], focus: ["start"], arrow: { from: "start", to: "kern", label: "5,000,000" } },
+    { caption: "The read took 27,000 ns. Divided by 10,000 that is slot 2, so the program adds 1 to slot 2. It then removes the entry for the thread.",
+      change: [{ id: "h2", sub: "10", tone: "ok" }], remove: ["s"], focus: ["hist"], arrow: { from: "kern", to: "hist", label: "+1" } },
+    { caption: "The kernel returns to the shop. Our two programs ran inside the shop's own system call, so no switch to another program was needed.",
+      change: [{ id: "r", at: "shop", sub: "done", tone: "ok" }, { id: "h2", tone: "default" }], focus: ["shop"] },
   ]}
 />
+
+The program looks up the thread because a server can have several reads in progress at once. (With several threads, the array could <Hover tip="Two cores can add to the same slot at the same moment. Each core reads the old value, adds 1 and writes it back, so one of the two additions is lost. The program can use an atomic addition, or a per-CPU map, which has a separate copy for each core. Chapter 13 covers the problem.">lose a count</Hover>. Our shop has one thread.)
+
+</Sub>
+
+<Sub n="3.2" title="The small language">
+
+The C code is compiled to instructions for a processor that doesn't exist. Such instructions are called **bytecode**. Almost every one is 8 bytes long and says what to do, with which registers, and with which constant. Loading a 64-bit number takes 16 bytes and uses up two line numbers, so the numbers in a listing sometimes skip one.
+
+There are <Hover tip="r0 holds results, r1 to r5 hold the arguments for a helper, and r6 to r9 keep their values during a helper call. r10 holds the address of 512 bytes of memory for local variables.">eleven registers</Hover>. This language and the system around it are **eBPF**, or often just **BPF**. The name goes back to the <Hover tip="BPF stands for Berkeley Packet Filter. It let a tool such as tcpdump give the kernel a tiny program that chose which network packets to copy. The e stands for extended, for the larger version that Linux added in 2014.">packet filter from 1992</Hover> it grew out of.
+
+You can compile the program and look at the instructions. `-DSHOP=` puts the shop's process number into the code, so compile again if you restart the shop. `-I` tells clang where Debian keeps one of the header files. `-g` adds information about the types and lines of the source.
+
+```shell
+clang -O2 -g -target bpf -DSHOP=$SHOP \
+  -I/usr/include/$(uname -m)-linux-gnu \
+  -c readtime.bpf.c -o readtime.bpf.o
+llvm-objdump -d --no-show-raw-insn readtime.bpf.o
+```
+
+This is the middle of `read_ends`, with our comments on the right:
+
+```text
+ 8:  if r6 == 0x0 goto +0x13    # no start time: go to the end
+ 9:  call 0x5                   # helper 5, the time now, in r0
+10:  r1 = *(u64 *)(r6 + 0x0)    # the start time
+11:  r0 -= r1
+12:  r0 /= 0x2710               # 0x2710 is 10,000
+13:  r1 = 0x1f                  # 0x1f is 31
+14:  if r1 > r0 goto +0x1       # 31 is larger: skip one
+15:  r0 = 0x1f                  # otherwise the slot is 31
+```
+
+The kernel can run this with a loop that takes one instruction, does what it says, and moves on to the next. Such code is an **interpreter**. Before every access to memory it could look at the address, and it could stop a program that has run for too long.
+
+That protects the kernel, but it has two problems. Checking every step costs time on every read of the shop. And when a check fails, the program is already halfway through its work. It may hold a lock that other code waits for. We would like to know before the program runs for the first time that no step can fail.
+
+</Sub>
+
+<SectionHeading n="04" id="verifier">Version 4: examine the program before it runs</SectionHeading>
+
+The kernel can read the whole program when we load it. If it can show that every step is safe for every possible input, the program needs no checks while it runs. If it can't show that, it refuses to load the program. The part of Linux that does this is the **verifier**.
+
+<Sub n="4.1" title="What it keeps track of">
+
+The verifier goes through the program instruction by instruction, without running it. The real times aren't known yet, so the verifier can't calculate with them. For each register it writes down what is known about the value:
+
+- **What kind of value it is.** It can be a plain number, or an address in a known piece of memory, such as an entry of a map.
+- **For a number, the smallest and the largest value it can have.** A number that comes from a helper can be anything.
+
+An access to memory is allowed only through an address of a known kind, and only if the smallest and the largest possible position are both inside that piece of memory.
+
+This knowledge changes at each `if`. After `if (slot > 31)`, the number is larger than 31 on one path and at most 31 on the other. The verifier has to follow both paths. It writes one on a list for later.
+
+</Sub>
+
+<Sub n="4.2" title="Our program, path by path">
+
+`read_ends` has two `if` statements and three paths from start to end. The compiler turned the second test around: the bytecode asks whether 31 is larger than the slot. A slot of exactly 31 therefore goes with the larger ones and is set to 31, which changes nothing.
+
+<Figure caption="The three paths through read_ends.">
+<Tree nodeWidth={150} root={{ label: "start time found?", accent: true, children: [
+  { label: "yes", sub: "calculate the slot", children: [
+    { label: "31 or more", sub: "use slot 31" },
+    { label: "0 to 30", sub: "use it as it is" },
+  ] },
+  { label: "no", sub: "return at once" },
+] }} />
 </Figure>
 
-Two things in the table below need a name. The **context** is a structure describing the event that fired the program: for a packet program it holds the addresses where the packet starts and ends, and for a kprobe it holds the CPU's registers at the moment of the call. A **helper** is a function the kernel provides for programs to call, such as the one that looks up a map entry.
+<Scene
+  title="The verifier follows read_ends"
+  itemWidth={148}
+  regions={[
+    { id: "code", label: "At this line", col: 0, row: 0 },
+    { id: "know", label: "What the verifier knows", sub: "for every possible input", col: 1, row: 0, span: 2 },
+    { id: "todo", label: "Paths for later", col: 0, row: 1, span: 3 },
+  ]}
+  frames={[
+    { caption: "The program looks up the thread in `start`. The helper returns the address of an 8-byte entry, or 0 if there is none. The verifier knows only that it is one of the two.",
+      items: [
+        { id: "c", at: "code", label: "t0 = lookup(...)", tone: "accent" },
+        { id: "t", at: "know", label: "t0", sub: "an entry, or 0", tone: "dirty" },
+      ], focus: ["know"] },
+    { caption: "At `if (!t0)` there are two paths. The one where `t0` is 0 goes on the list. On this path `t0` is the address of an entry.",
+      change: [{ id: "c", label: "if (!t0)" }, { id: "t", sub: "an entry, 8 bytes", tone: "ok" }], add: [{ id: "p1", at: "todo", label: "t0 is 0", tone: "dim" }], focus: ["know", "todo"] },
+    { caption: "Reading 8 bytes through `t0` is allowed, because the entry has 8 bytes. The slot is a time minus a time, divided by 10,000. The verifier knows nothing about the times, and in Linux 6.12 it doesn't work out limits for a division. So for it the slot can be any number.",
+      change: [{ id: "c", label: "slot = ..." }], add: [{ id: "s", at: "know", label: "slot", sub: "any number", tone: "dirty" }], focus: ["know"] },
+    { caption: "The bytecode asks whether 31 is larger than the slot. The path where it is larger goes on the list, with a slot from 0 to 30. On this path the program sets the slot to 31.",
+      change: [{ id: "c", label: "if (31 > slot)" }, { id: "s", sub: "31", tone: "ok" }], add: [{ id: "p2", at: "todo", label: "slot is 0 to 30", tone: "dim" }], focus: ["know", "todo"] },
+    { caption: "`hist[31]` begins at byte 31 × 8 = 248 and ends at byte 255. The array has 256 bytes, so this is allowed. The path then removes the entry for the thread, reaches `return` and is finished.",
+      change: [{ id: "c", label: "hist[slot]++" }], add: [{ id: "a", at: "know", label: "position in hist", sub: "byte 248", tone: "ok" }], focus: ["know"] },
+    { caption: "The verifier takes the path that it added last and goes back to `hist[slot]++`. The slot is 0 to 30, so the position is between byte 0 and byte 240. Both ends are inside the array, and this path is fine too.",
+      change: [{ id: "s", sub: "0 to 30" }, { id: "a", sub: "byte 0 to 240" }], remove: ["p2"], focus: ["know"], arrow: { from: "todo", to: "code", label: "next path" } },
+    { caption: "On the path where `t0` is 0, the program jumps to its end and never uses `t0`. The list is empty, so the verifier accepts `read_ends`. It examines `read_begins` in the same way.",
+      change: [{ id: "c", label: "return 0" }, { id: "t", sub: "0", tone: "default" }], remove: ["p1", "s", "a"], focus: ["code"], arrow: { from: "todo", to: "code", label: "next path" } },
+  ]}
+/>
 
-| Register | Role |
+`read_ends` has 27 instructions, and the verifier needed 41 steps for it, because it went through some of them on more than one path. With `-d`, `bpftool` prints the verifier's notes. This loads the two programs without attaching them, and then removes them again:
+
+```shell
+sudo bpftool -d prog loadall readtime.bpf.o /sys/fs/bpf/readtime
+sudo rm -r /sys/fs/bpf/readtime
+```
+
+These are three of the notes, shortened:
+
+```text
+ 8: if r6 == 0x0 goto pc+19  ; R6=map_value(map=start,ks=4,vs=8)
+14: if r1 > r0 goto pc+1     ; R0=scalar(umin=31) R1=31
+from 14 to 16:                 R0=scalar(smin=0,umax=30)
+```
+
+`map_value` is an entry of a map, and `vs=8` is its size. `scalar` is a plain number, with its smallest and largest value.
+
+</Sub>
+
+<Sub n="4.3" title="A program it refuses">
+
+Now make the mistake from Version 2. Copy the file to `nocap.bpf.c`, delete the two lines that limit the slot to 31, and compile it in the same way.
+
+```shell
+grep -v -e 'if (slot > 31)' -e 'slot = 31;' \
+  readtime.bpf.c > nocap.bpf.c
+clang -O2 -g -target bpf -DSHOP=$SHOP \
+  -I/usr/include/$(uname -m)-linux-gnu \
+  -c nocap.bpf.c -o nocap.bpf.o
+sudo bpftool prog loadall nocap.bpf.o /sys/fs/bpf/nocap
+```
+
+The load fails, and `bpftool` prints the verifier's notes. The last lines, with the long ones shortened, are:
+
+```text
+12: (37) r0 /= 10000         ; R0_w=scalar()
+; hist[slot]++; @ nocap.bpf.c:34
+13: (67) r0 <<= 3            ; R0_w=scalar(smax=0x7fff...,umax=0xffff...)
+14: (18) r1 = 0xffff800082b5e000   ; R1_w=map_value(map=nocap.bss,...)
+16: (0f) r1 += r0
+math between map_value pointer and register with unbounded min value
+is not allowed
+```
+
+`r0` is the slot, and `scalar()` with nothing in the brackets means any number. `<<= 3` multiplies it by 8, the size of a slot. `r1` is the address of `hist`. Then the program adds the two. The verifier stops there, because the result could be anywhere in memory.
+
+The message names line 34, where the array is used. The mistake is earlier: the program never tests the slot. The verifier learns about numbers mostly from the tests in your program, so the usual fix is to add one.
+
+</Sub>
+
+<Sub n="4.4" title="Loops, and when it gives up">
+
+The program also has to end. When it has a loop, the verifier follows it round by round. This one waits for a variable that the program itself never changes. The variable is declared `volatile`, which tells the compiler that its value can change at any time, so the compiler keeps the loop:
+
+```c
+while (!ready)
+    ;
+```
+
+After a few rounds the verifier knows exactly the same as in an earlier round, so the loop may never end. It refuses the program with `infinite loop detected at insn 2`.
+
+Since Linux 5.3, a loop with a fixed number of rounds is allowed. The verifier goes through all the rounds. To limit that time, it stops after a million steps in total.
+
+<Predict
+  q="A program has a loop that adds up i × i. The whole program has 13 instructions, and 8 of them are in the loop. It runs the loop 130,000 times. Does it load?"
+  options={["Yes, it has only 13 instructions", "No, it needs too many steps", "No, loops aren't allowed"]}
+  answer={1}
+>
+130,000 rounds of 8 instructions are 1,040,000 steps, more than the million it
+may use. The kernel answers `BPF program is too large. Processed 1000001 insn`,
+although the program is tiny. With 120,000 rounds it needs 960,005 steps and
+loads.
+</Predict>
+
+The number of paths can grow quickly too: twenty `if` statements in a row could give a million combinations. So the verifier skips the rest of a path when an <Hover tip="The kernel documentation calls this pruning. The verifier compares the two visits only at certain instructions, such as the targets of jumps.">earlier visit to the same instruction</Hover> already covered all the values that are possible now.
+
+When the verifier isn't sure, it refuses. Some harmless programs are refused too.
+
+<DeepDive kind="detail" title="How do programs do more work than a million steps allow?" answer="They let a helper run the loop, or they split the work over several programs.">
+
+With the helper `bpf_loop`, added in Linux 5.17, a program passes the kernel a function and a number of rounds. The verifier has to look at the function, and it doesn't have to follow each round. Linux 6.4 added loops over an **iterator**, an object from the kernel that hands out one item at a time and is known to end.
+
+A program can also jump to another one with a **tail call**. Each program is verified separately, and the kernel limits how many such jumps can follow each other.
+
+</DeepDive>
+
+<Checkpoint n={1}
+  have={[
+    "Two programs run at the beginning and the end of each read.",
+    "One map keeps the start times, and the other counts the reads.",
+    "The verifier examines every path before the programs are loaded.",
+  ]}
+  q="A read was already in progress when we attached the two programs. What does read_ends do when that read finishes?"
+>
+It finds nothing in `start`, because `read_begins` never ran for this read.
+`t0` is 0, so the program returns at once. The verifier refuses the program
+if you leave out this test.
+</Checkpoint>
+
+</Sub>
+
+<SectionHeading n="05" id="jit">Version 5: compile it for this processor</SectionHeading>
+
+<Sub n="5.1" title="From bytecode to machine code">
+
+The interpreter no longer has to check anything, but it still has to take each instruction, look at what it says, and jump to the code for it.
+
+Once a program is accepted, the kernel can translate it into instructions of the real processor. A compiler that does this when a program is loaded is a **JIT compiler**, for "just in time". Many instructions become one, and some need two or more:
+
+| eBPF | What our ARM processor got |
 |---|---|
-| **r0** | Return values, from helpers and from the program itself |
-| **r1–r5** | Arguments. On entry r1 is the context pointer: an `xdp_md` for XDP, `pt_regs` for a kprobe. |
-| **r6–r9** | Keep their value across a helper call, so a program can park something there |
-| **r10** | Read-only pointer to the program's **stack**: 512 bytes of scratch space for local variables |
+| `r0 -= r1` | `sub x7, x7, x0` |
+| `r0 /= 10000` | `mov x10, #10000` and `udiv x7, x7, x10` |
+| `call 5` | the helper's address in `x10`, then `blr x10` |
 
-That 512 is `MAX_BPF_STACK` in `include/linux/filter.h`, and people hit it when they put a 600-byte struct on the stack. All eleven registers are 64 bits wide, and they map one to one onto x86-64 and arm64 registers, so the JIT can stay simple. Since October 2024 the instruction set has been an IETF standard, [RFC 9669](https://www.rfc-editor.org/rfc/rfc9669.html).
+Most distributions have the JIT compiler switched on, and some build the kernel <Hover tip="The option is CONFIG_BPF_JIT_ALWAYS_ON. Its description says that it removes the interpreter to avoid speculative execution of BPF instructions by it. Chapter 44 explains attacks that use speculative execution.">without the interpreter</Hover>.
+
+<DeepDive kind="detail" title="How much slower is an interpreter?" answer="About twelve times in this small test in user space.">
+
+This is a tiny interpreter for five eBPF instructions, with their real numbers. It adds up the numbers below 100 million, once through the interpreter and once as compiled C. Linux has a better interpreter than this one, so take the result as a rough size.
+
+```c
+#include <stdint.h>
+#include <stdio.h>
+#include <time.h>
+
+struct insn {
+    uint8_t code, dst : 4, src : 4;
+    int16_t off;
+    int32_t imm;
+};
+enum { MOV_K = 0xb7, ADD_K = 0x07, ADD_X = 0x0f,
+       JLT_K = 0xa5, EXIT = 0x95 };
+
+uint64_t run(const struct insn *pc) {
+    uint64_t r[11] = {0};
+    for (;; pc++)
+        switch (pc->code) {
+        case MOV_K: r[pc->dst] = (int64_t)pc->imm; break;
+        case ADD_K: r[pc->dst] += (int64_t)pc->imm; break;
+        case ADD_X: r[pc->dst] += r[pc->src]; break;
+        case JLT_K:
+            if (r[pc->dst] < (uint64_t)pc->imm) pc += pc->off;
+            break;
+        case EXIT:  return r[0];
+        }
+}
+
+const struct insn prog[] = {
+    {MOV_K, 0, 0, 0, 0},            // r0 = 0
+    {MOV_K, 1, 0, 0, 0},            // r1 = 0
+    {ADD_X, 0, 1, 0, 0},            // r0 += r1
+    {ADD_K, 1, 0, 0, 1},            // r1 += 1
+    {JLT_K, 1, 0, -3, 100000000},   // if r1 < 100000000, go back 3
+    {EXIT, 0, 0, 0, 0},
+};
+
+double seconds(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec + t.tv_nsec / 1e9;
+}
+
+int main(void) {
+    double t0 = seconds();
+    uint64_t a = run(prog);
+    double t1 = seconds();
+    uint64_t b = 0, i = 0;
+    do {
+        b += i; i += 1;
+        __asm__ volatile("" : "+r"(b), "+r"(i));   // keep the loop
+    } while (i < 100000000);
+    double t2 = seconds();
+    printf("%lu %lu\n", a, b);
+    printf("interpreted %.2f s, machine code %.2f s\n",
+           t1 - t0, t2 - t1);
+}
+```
+
+Compiled with `gcc -O2 interp.c -o interp`, it printed this. Two more runs differed by at most 0.01 s:
+
+```text
+4999999950000000 4999999950000000
+interpreted 0.25 s, machine code 0.02 s
+```
+
+</DeepDive>
 
 </Sub>
 
-<Sub n="4.2" title="Maps: the only state that outlives one call">
+<Sub n="5.2" title="The answer for the shop">
 
-A program runs for one event and returns, and its registers and stack disappear with it. The counter needs its count to survive until the next `openat`, so anything a program wants to remember or hand to user space goes in a **map**: a table owned by the kernel, with a file descriptor, created before the program loads. (Global variables are maps too, created behind your back by a loader library called libbpf.)
+Now load the original program again, this time with `autoattach`. `bpftool` creates the maps and passes the bytecode to the kernel with the system call `bpf`. Then it attaches both functions to their hooks and gives them names in the folder `/sys/fs/bpf`. Let them run for 5 seconds. Then print the map with the array, which `bpftool` calls `readtime.bss`, and remove the programs.
 
-<Picture
-  src="/images/chapters/48-ebpf/maps-shared-with-user-space.png"
-  alt="Diagram of an eBPF map in the kernel connected to a user-space process through a syscall and to two eBPF programs at the socket and TCP/IP layers"
-  caption="One map with three users: a process reading and writing it through the bpf() syscall, and two programs at different hooks. That's how the counter handed its table to bpftrace, and how programs at different hooks share state."
-  credit="Image: the eBPF.io authors, CC BY 4.0, from ebpf.io"
-  href="https://ebpf.io/what-is-ebpf/"
-/>
+```shell
+sudo bpftool prog loadall readtime.bpf.o \
+  /sys/fs/bpf/readtime autoattach
+sleep 5
+sudo bpftool map dump name readtime.bss
+sudo rm -r /sys/fs/bpf/readtime
+```
 
-Maps come in several shapes, and the shape affects speed:
+```text
+[{
+        "value": {
+            ".bss": [{
+                    "hist": [2724438,8,14191,13272,46,4,2,0,0,2,1,1,0,
+                    ...
+```
 
-<Compare
-  cols={["Map type", "Shape", "Where you meet it"]}
-  rows={[
-    ["HASH", "Key to value, preallocated buckets", "Connection tables, per-PID state"],
-    ["ARRAY", "Integer index to value, fixed size, never deleted", "Config, counters, the verifier inlines lookups"],
-    ["PERCPU_HASH / PERCPU_ARRAY", "One value slot per CPU per key", "Counters with no atomics: the drop counter in section 5"],
-    ["LRU_HASH", "Hash that evicts least-recently-used entries when full", "Flow tables in Cilium and Katran that must not fill up"],
-    ["RINGBUF (5.8)", "One ring buffer shared by all CPUs, mapped into user space", "Event streams: Falco's modern probe, Tetragon"],
-    ["PROG_ARRAY", "Array of programs, for tail calls (one program handing control to another)", "Chaining programs past the size limit"],
-  ]}
-/>
+| Time of one read | Reads | |
+|---|---|---|
+| under 10 µs | 2,724,438 | from memory |
+| 10 to 20 µs | 8 | |
+| 20 to 30 µs | 14,191 | from the disk |
+| 30 to 40 µs | 13,272 | from the disk |
+| 40 µs and more | 57 | |
 
-<Why>Why per-CPU?</Why>
+Most reads fall into two groups. Out of 2.75 million reads, 1 in 100 took 20 to 40 microseconds. That is how often our test shop asks for an old picture, so these are most likely the reads that waited for the disk. The slot from 10 to 20 <Hover tip="On other runs it had between 9 and more than 7,000 reads. We don't know why.">varies from run to run</Hover>.
 
-A counter that every CPU increments needs an **atomic** add, an instruction that stays correct when two CPUs update the same memory at once. To do that, the CPUs have to take turns on the **cache line**, the chunk of memory holding the counter, so at millions of packets a second the line bounces between cores, as chapter 13 describes. Give each CPU its own slot and the increment becomes a plain load, add and store, because nobody else touches that slot. User space adds the slots up when it reads.
+What did this cost the shop? We ran it alone, with our two programs, and with `perf` as in section 1, in turns, six times for each tool. These are the middle values. The last row is from section 1, where the shop alone was a little faster.
+
+| The shop runs | Requests a second | One request |
+|---|---|---|
+| alone | 577,000 | 1.73 µs |
+| with our two programs | 545,000 | 1.83 µs |
+| with `perf` | 522,000 | 1.92 µs |
+| with `strace` | about 9,000 | about 110 µs |
+
+Our programs and their hooks added about 0.10 microseconds to each request. `perf` added almost twice as much. It has to copy two records out of the kernel for each read and write them to a file, and the calculation would still be left to do.
 
 </Sub>
 
-<Sub n="4.3" title="Program types and attach points">
+<SectionHeading n="06" id="details">Version 6: ask which file it was</SectionHeading>
 
-A program's **type** decides what its context looks like, which helpers it can call and what its return value means. Its **attach point** decides when it runs. A 6.10 kernel's `bpftool feature probe` lists 32 program types. These are the ones you'll most likely meet:
+<Sub n="6.1" title="Send out only the slow ones">
 
-<Compare
-  cols={["Hook", "Fires on", "Stable?", "Typical user"]}
-  rows={[
-    ["kprobe / kretprobe", "Entry or return of almost any function inside the kernel", "No, internal functions change", "bpftrace, BCC (an earlier tracing toolkit)"],
-    ["tracepoint / raw_tp", "A marker the kernel developers placed in the code on purpose", "Yes, treated as an interface programs can rely on", "Syscall and scheduler tracing"],
-    ["fentry / fexit (5.5)", "Entry or exit of a kernel function, through a small generated stub (a BPF trampoline)", "No, same as kprobe", "Modern tracers, Tetragon"],
-    ["uprobe / uretprobe", "An instruction inside a user-space program or library", "Depends on the binary", "Tracing TLS libraries, runtimes"],
-    ["XDP", "A packet that just reached the network driver, before the kernel has built its usual per-packet record, the sk_buff", "Yes", "Cloudflare, Katran, Cilium"],
-    ["tc (sched_cls)", "A packet entering or leaving, after the sk_buff exists", "Yes", "Cilium datapath, egress policy"],
-    ["cgroup/*", "Socket operations, device access, connect() and sysctl for a cgroup, a group of processes the kernel tracks together, such as a container", "Yes", "systemd, Cilium socket LB"],
-    ["LSM (5.7)", "The kernel's security checkpoints (Linux Security Modules): opening a file, running a program, mapping memory", "Yes", "Tetragon, KRSI-style policy"],
+For the slow reads we want the name of the file. They are few, so we can afford one record for each.
+
+In a map such as `start`, the program outside would have to look for new records again and again. For this eBPF has a <Hover tip="It was added in Linux 5.8. Before that, programs used a separate buffer for each core, which needs more memory and can deliver records out of order.">**ring buffer**</Hover>, a kind of map that works as a queue. The eBPF program adds records at one end, and a program in user mode reads them from the other. The reader can sleep until something arrives. If it is too slow and the buffer is full, new records are lost, and the shop doesn't wait.
+
+**bpftrace** is a tool with a short language for such questions. It turns a script into eBPF programs, loads them, and prints what they send. Save this as `slow.bt`:
+
+```c
+fentry:vfs_read /pid == $1/ { @t[tid] = nsecs; }
+
+fexit:vfs_read /@t[tid]/ {
+  $us = (nsecs - @t[tid]) / 1000;
+  delete(@t, tid);
+  if ($us > 10) {
+    printf("%d us  %s\n", $us,
+           str(args.file->f_path.dentry->d_name.name));
+  }
+}
+
+interval:s:3 { exit(); }
+END { clear(@t); }
+```
+
+Each block has a hook, then a condition between two slashes, then what to do. `$1` is the number we'll pass on the command line, `@t` is a map, and `printf` sends a record through a ring buffer. `vfs_read` is the function inside the kernel that does the work for `read`. `fentry` runs a program when a kernel function begins, and `fexit` when it returns. Both can see the function's arguments, and the first argument of `vfs_read` describes the open file.
+
+```shell
+$ sudo bpftrace slow.bt $SHOP > slow.txt
+$ head -4 slow.txt
+Attaching 4 probes...
+29 us  old1.jpg
+27 us  old14.jpg
+34 us  old42.jpg
+$ grep -c us slow.txt
+15152
+$ grep -c old slow.txt
+15150
+```
+
+In 3 seconds there were 15,152 slow reads, and all but two were for old pictures. So the shop does wait for the disk, in 1 request of 100. But nearly all of these waits took less than 40 microseconds, and a page needs only one picture. A customer can't notice that. If this were the real shop, the disk wouldn't be the reason for the slow pages, and we would measure the next step of the page in the same way. On a server with a slow or busy disk, the same script could show reads of many milliseconds.
+
+</Sub>
+
+<Sub n="6.2" title="Where is the name?">
+
+The expression `args.file->f_path.dentry->d_name.name` follows the kernel's own data structures <Hover tip="The verifier can't know whether an address found inside a kernel structure is still good. A tracing program therefore reads through such addresses in a protected way: if nothing is there, it gets zeros or an error, and the kernel continues.">from the open file to its name</Hover>. In the compiled program, each step is a number: how many bytes from the start of the structure the next field is.
+
+On our kernel, `f_path` is 64 bytes into the structure for an open file. This number isn't the same everywhere. In Linux 6.12 the kernel's authors put the fields of that structure in a new order, and `f_path` moved. A program compiled with the old number would load on the new kernel, read whatever is there now, and print nonsense.
+
+So the kernel carries a description of its own types: every structure, every field and its position. The format is **BTF**, and on our machine the description is a file of 4.9 MB, `/sys/kernel/btf/vmlinux`. bpftrace reads it each time it starts and compiles your script for the kernel it finds.
+
+A program that is compiled once and sent to many machines can use the same description. A library called **libbpf** then corrects the numbers when the program is loaded, which is known as **CO-RE**, "compile once, run everywhere".
+
+<DeepDive kind="detail" title="How does CO-RE correct the numbers?" answer="The compiled file keeps the names of the fields, and libbpf looks them up on the machine where the program is loaded.">
+
+The compiler writes down the name of each field next to the instruction that uses it.
+
+<StepSequence
+  title="One field, corrected when the program is loaded"
+  actors={["clang", "libbpf", "BTF", "verifier"]}
+  messages={[
+    { from: 0, to: 1, label: "program + names", note: "The compiled file says: this instruction uses the field `f_path` of `struct file`. The compiler needs no headers of the target kernel." },
+    { from: 1, to: 2, label: "where is f_path?", note: "On the target machine, libbpf asks the running kernel's description." },
+    { from: 2, to: 1, label: "at byte 64", note: "This is the answer on our kernel. Another kernel can give another number." },
+    { from: 1, to: 3, label: "corrected program", note: "libbpf puts 64 into the instruction and loads the program. The verifier examines it as usual. If the field doesn't exist any more, the load fails." },
   ]}
 />
+
+This corrects positions. If a function such as `vfs_read` is renamed or removed, the program can't be attached, and its author has to change it.
+
+</DeepDive>
+
+<DeepDive kind="detail" title="What else can a program call?" answer="Helpers are a fixed list. Newer additions are kfuncs, which may change from one kernel version to the next.">
+
+Linux 6.12 has 211 helpers. Their arguments and meaning don't change, so a program that uses them keeps working. That is also why the kernel's authors have become careful about adding more.
+
+New functions are now offered as **kfuncs**. These are ordinary functions inside the kernel that have been marked as callable from eBPF. The verifier uses BTF to see whether the arguments have the right types. [The documentation](https://docs.kernel.org/bpf/kfuncs.html) says that they have no stable interface and can change or disappear between versions.
+
+An example is `bpf_path_d_path`, which turns a file into its full path. In Linux 6.12 only security programs may call it, the kind described in section 7. Each type of program has its own list of helpers and kfuncs.
+
+</DeepDive>
+
+</Sub>
+
+<SectionHeading n="07" id="hooks">Choosing a hook</SectionHeading>
+
+<Sub n="7.1" title="What each hook costs">
 
 <Picture
   src="/images/chapters/48-ebpf/hook-points.png"
   alt="Diagram of the storage and network paths through the kernel with eBPF badges at the syscall, VFS, block device, sockets, TCP/IP, network device and user-space process"
-  caption="Some of the places a program can sit, on the storage path (left) and the network path (right). Each badge is a hook, from the syscall boundary to the network card, and even a user-space process through a uprobe."
+  caption="Some of the places where a program can be attached. Each yellow badge is a hook."
   credit="Image: the eBPF.io authors, CC BY 4.0, from ebpf.io"
   href="https://ebpf.io/what-is-ebpf/"
 />
 
-"Unstable" is meant literally: a kprobe on `tcp_v4_connect` works until a release inlines or renames that function, and then your tool attaches to nothing. BTF and CO-RE (section 5.6) partly solve that.
+For measuring, the kernel has three ways to get from its own code to your program:
 
-Our counter touched nothing but its own map, so it never stretched the verifier. A packet filter does, because it reads bytes from outside whose length it can't know in advance. We'll build one that drops UDP packets to port 9999.
+- **A tracepoint** is a call that the kernel's authors put into the source.
+- **fentry and fexit** use a few empty instructions that the compiler leaves at the start of most kernel functions. When you attach a program, the kernel replaces them with a jump to a small piece of code that calls it.
+- **A kprobe** can be placed on almost any instruction in the kernel. The kernel replaces that instruction with one that causes a fault, and the fault handler calls your program. A **uprobe** does the same for code in user mode. A **kretprobe** runs a program when a function returns, and on our machine it causes <Hover tip="It puts a kprobe at the start of the function. There it changes the return address, so that the function returns into the kernel's probe code first. On ARM that code causes the second fault.">two faults</Hover>.
+
+To compare them, we need a system call that does almost nothing itself. `getppid` returns the number of the parent process. The test program calls it 5 million times in a loop and prints the average, and each eBPF program only adds 1 to a counter.
+
+<Compare
+  cols={["Attached to getppid", "One call", "Added by the probe"]}
+  rows={[
+    ["Nothing", "110 ns", "0"],
+    ["fentry", "114 ns", "4 ns"],
+    ["tracepoint", "120 ns", "10 ns"],
+    ["fexit", "150 ns", "40 ns"],
+    ["kprobe", "202 ns", "92 ns"],
+    ["kretprobe", "255 ns", "145 ns"],
+  ]}
+/>
+
+On our machine a kprobe costs more than 20 times as much as fentry. On x86-64 a kprobe at the start of a function can often use the same empty instructions as fentry, so the difference is usually smaller there.
+
+<DeepDive kind="detail" title="How to repeat this test" answer="A short C program makes the calls, and bpftrace attaches one probe at a time.">
+
+```c
+// getppid.c
+#include <stdio.h>
+#include <sys/syscall.h>
+#include <time.h>
+#include <unistd.h>
+
+int main(void) {
+    enum { N = 5000000 };
+    struct timespec a, b;
+    clock_gettime(CLOCK_MONOTONIC, &a);
+    for (int i = 0; i < N; i++)
+        syscall(SYS_getppid);
+    clock_gettime(CLOCK_MONOTONIC, &b);
+    double ns = (b.tv_sec - a.tv_sec) * 1e9 + (b.tv_nsec - a.tv_nsec);
+    printf("%.0f ns per call\n", ns / N);
+}
+```
+
+`taskset -c 2` keeps the program on one core, so that the runs are comparable. The option `-c` of bpftrace starts a program and stops when it ends. On x86-64 the function is called `__x64_sys_getppid`.
+
+```shell
+gcc -O2 getppid.c -o getppid
+taskset -c 2 ./getppid
+P=__arm64_sys_getppid
+for probe in fentry:$P tracepoint:syscalls:sys_enter_getppid \
+             fexit:$P kprobe:$P kretprobe:$P; do
+  echo $probe
+  sudo bpftrace -c "/usr/bin/taskset -c 2 ./getppid" \
+    -e "$probe { @ = count(); }"
+done
+```
+
+The numbers in the table are the middle one of three runs.
+
+fexit costs more than fentry because of the small piece of code between the function and our program. For fentry it runs our program and goes back into the function. For fexit it has to call the function itself, keep its result, run our program and then return for it. It also counts itself in and out, so that it isn't freed while in use. [A test in the kernel's source](https://github.com/torvalds/linux/commit/7df4e597ea2cfd677e65730948153d5544986a10) shows a similar difference, about 40 ns. We haven't measured how much each part costs.
+
+</DeepDive>
+
+Multiply the cost by how often the hook is reached. With 600,000 reads a second, a kprobe and a kretprobe on each read would take 600,000 × 237 ns = 142 ms of every second, or 14% of a core. On a function that runs 100 times a second, the same pair costs 0.002%.
+
+This gives a short rule for choosing:
+
+1. Start with a tracepoint if there is one at the right place. It usually stays the same for longer than a kernel function, although [there is no promise](https://docs.kernel.org/bpf/bpf_design_QA.html). Version 5 needed only the beginning and the end of `read`, and both have one.
+2. If you need the arguments of a kernel function, use fentry or fexit. In Version 6 we wanted the name of the file, and `vfs_read` gets the open file as an argument.
+3. For a place in the middle of a function, use a kprobe, but first look at how often it is reached.
+4. If the program should decide something, use one of the hooks in the next part.
 
 </Sub>
 
-<SectionHeading n="05" id="load-path">From C source to a dropped packet</SectionHeading>
+<Sub n="7.2" title="Programs that decide">
 
-<Sub n="5.1" title="The program and its journey">
+The programs so far only watch. At other hooks, the kernel uses the program's result to decide what happens next. `systemd` uses one kind to decide whether a service may open a device. It attaches the program to the service's [cgroup](/topics/11-containers#cgroups).
 
-A packet reaching a machine goes through the network card (**NIC**), which copies the bytes into memory, and then through the **driver**, the kernel's code for that card. **XDP** (eXpress Data Path) lets an eBPF program run right there in the driver, on the raw bytes, and return a verdict: `XDP_DROP` to throw the packet away, or `XDP_PASS` to let it continue into the normal network stack (chapter 10). The program's context is an `xdp_md` holding two pointers, `data`, where the packet starts, and `data_end`, one byte past its last byte.
+| Hook | Runs for | Its result decides | Used by |
+|---|---|---|---|
+| **XDP** | each packet that arrives, in the network driver | drop it, pass it on, or send it out again | [Cloudflare](https://blog.cloudflare.com/l4drop-xdp-ebpf-based-ddos-mitigations/) against attacks, [Katran](https://engineering.fb.com/2018/05/22/open-source/open-sourcing-katran-a-scalable-network-load-balancer/), Meta's load balancer |
+| **tc** | each packet in or out, after the kernel has made its record for it | drop, change or redirect it | [Cilium](https://docs.cilium.io/en/stable/network/kubernetes/kubeproxy-free/), networking for Kubernetes |
+| **cgroup** | device access, connections and packets of one group of processes | allow or refuse, or change the address | systemd, Cilium |
+| **LSM** | security decisions of the kernel, such as opening a file | allow or refuse | systemd, security tools |
+
+The verifier makes sure that such a program can't damage the kernel, but it can't know what you want. An XDP program that drops every packet is accepted, and then you lose your connection to the machine. The box below tries one where it can't do harm.
+
+<DeepDive kind="detail" title="A program that drops packets, in a closed test network" answer="A short XDP program drops UDP packets to one port. The test uses two network namespaces, so your real network isn't touched.">
+
+This program drops UDP packets to port 9999. Its input is the address of the first byte of the packet and the address after the last one. The sender decides how long a packet is, so the program first tests whether all three headers fit. Without that `if`, the verifier refuses it with `invalid access to packet`.
+
+```c
+// drop.bpf.c
+#include <linux/bpf.h>
+#include <linux/if_ether.h>
+#include <linux/in.h>
+#include <linux/ip.h>
+#include <linux/udp.h>
+#include <bpf/bpf_endian.h>
+#include <bpf/bpf_helpers.h>
+
+__u64 dropped;
+```
+
+```c
+SEC("xdp")
+int drop_9999(struct xdp_md *ctx)
+{
+    void *end = (void *)(long)ctx->data_end;
+    struct ethhdr *eth = (void *)(long)ctx->data;
+    struct iphdr *ip = (void *)(eth + 1);
+    struct udphdr *udp = (void *)(ip + 1);
+    if ((void *)(udp + 1) > end)
+        return XDP_PASS;
+    if (eth->h_proto != bpf_htons(ETH_P_IP) || ip->ihl != 5 ||
+        ip->protocol != IPPROTO_UDP || udp->dest != bpf_htons(9999))
+        return XDP_PASS;
+    dropped++;
+    return XDP_DROP;
+}
+```
+
+The next commands create two network namespaces with a virtual cable between them ([chapter 11](/topics/11-containers#network) explains both), and attach the program at the far end:
+
+```shell
+clang -O2 -g -target bpf -I/usr/include/$(uname -m)-linux-gnu \
+  -c drop.bpf.c -o drop.bpf.o
+sudo ip netns add near
+sudo ip netns add far
+sudo ip -n near link add v0 type veth peer name v1 netns far
+sudo ip -n near addr add 10.48.0.1/24 dev v0
+sudo ip -n far addr add 10.48.0.2/24 dev v1
+sudo ip -n near link set v0 up
+sudo ip -n far link set v1 up
+sudo ip -n far link set v1 xdp obj drop.bpf.o sec xdp
+```
+
+Send five packets to port 9999 and five to port 53. No program listens on either port, so the kernel counts each packet that gets through as `UdpNoPorts`.
+
+```shell
+$ sudo ip netns exec near bash -c 'for i in 1 2 3 4 5; do
+    echo hi > /dev/udp/10.48.0.2/9999
+    echo hi > /dev/udp/10.48.0.2/53
+  done'
+$ sudo ip netns exec far nstat -az UdpNoPorts
+#kernel
+UdpNoPorts                      5                  0.0
+$ sudo bpftool map dump name drop.bss | grep dropped
+                    "dropped": 5
+$ sudo ip netns del near
+$ sudo ip netns del far
+```
+
+The five packets for port 53 reached the kernel's network code, and the five for port 9999 didn't. Deleting the namespaces also removed the program.
 
 <Picture
   src="/images/chapters/48-ebpf/xdp-in-the-network-stack.png"
   alt="Diagram from the XDP paper showing the XDP hook in the device driver before sk_buff allocation, with paths to drop, to AF_XDP sockets, to virtual devices and to the normal network stack, and BPF maps connected to the control plane"
-  caption="Where XDP sits, from the paper that introduced it. A packet from the network hardware meets the XDP program inside the device driver, before the kernel builds an sk_buff. It can be dropped, sent back out, handed to a user-space socket (AF_XDP), or passed up to the normal stack, where tc programs get another look."
+  caption="The XDP hook on a real network card, from the paper that introduced it. The program runs in the device driver at the bottom, before the kernel has made its record for the packet, the sk_buff."
   credit="Figure: Høiland-Jørgensen et al., The eXpress Data Path (CoNEXT 2018), CC BY-SA 4.0"
   href="https://github.com/tohojo/xdp-paper"
   narrow
 />
 
-A packet is a stack of headers followed by a payload: an Ethernet header (14 bytes), then an IP header, then a UDP header, which holds the destination port. To read the port, the program steps past each header in turn, and that's where the danger is. Since the sender decides how long the packet is, it may be shorter than a header, and reading past `data_end` would read memory that belongs to something else. So the program checks before every read. Each `if (... > data_end) return XDP_PASS` below means "too short to hold this header, leave it alone". When a packet is UDP and addressed to port 9999, the program adds one to a per-CPU counter in a map called `drops`, and drops it.
+The paper measured 24 million dropped packets a second on one core, against 4.8 million with a firewall rule in the normal path. A test between two namespaces can't show such numbers, because no network card takes part.
 
-```c
-SEC("xdp")
-int xdp_drop_9999(struct xdp_md *ctx)
-{
-    void *data     = (void *)(long)ctx->data;
-    void *data_end = (void *)(long)ctx->data_end;
-
-    struct ethhdr *eth = data;
-    if ((void *)(eth + 1) > data_end)          /* the check the verifier wants */
-        return XDP_PASS;
-    if (eth->h_proto != bpf_htons(ETH_P_IP))
-        return XDP_PASS;
-
-    struct iphdr *ip = (void *)(eth + 1);
-    if ((void *)(ip + 1) > data_end || ip->protocol != IPPROTO_UDP)
-        return XDP_PASS;
-
-    struct udphdr *udp = (void *)ip + ip->ihl * 4;
-    if ((void *)(udp + 1) > data_end)
-        return XDP_PASS;
-
-    if (udp->dest == bpf_htons(9999)) {
-        __u32 key = 0;
-        __u64 *n = bpf_map_lookup_elem(&drops, &key);   /* PERCPU_ARRAY */
-        if (n)
-            (*n)++;
-        return XDP_DROP;
-    }
-    return XDP_PASS;
-}
-```
-
-`SEC("xdp")` labels the function as an XDP program, so libbpf knows its type (section 4.3). `bpf_htons` converts a number into the byte order used on the wire, so 9999 compares correctly with the port inside the packet. Short as it is, the program trips over every part of the verifier that matters, but first, its journey from a file to a running hook. `clang` compiles the C into eBPF bytecode and stores it in an **ELF** object file, the standard format for compiled code on Linux. A user-space library, **libbpf**, creates the maps the program uses and then loads it by calling the `bpf()` system call with the command `BPF_PROG_LOAD`. The verifier checks it, the kernel rewrites some instructions, and the JIT compiles the result. Loading still isn't running: something has to attach the program to a hook.
-
-<Scene
-  title="From C source to a program that fires"
-  regions={[
-    { id: "src", label: "Your source", sub: "user space", col: 0, row: 0 },
-    { id: "lib", label: "libbpf", sub: "user space", col: 1, row: 0 },
-    { id: "maps", label: "Maps", sub: "kernel objects", col: 2, row: 0 },
-    { id: "ver", label: "Verifier", sub: "kernel", col: 0, row: 1 },
-    { id: "jit", label: "Rewrite + JIT", sub: "kernel", col: 1, row: 1 },
-    { id: "hook", label: "Hook: network driver", sub: "kernel", col: 2, row: 1 },
-  ]}
-  itemWidth={124}
-  frames={[
-    { caption: "You write the drop program in C.",
-      items: [{ id: "prog", at: "src", label: "xdp.c", sub: "C source", tone: "new" }],
-      focus: ["src"] },
-    { caption: "`clang -O2 -g -target bpf` compiles it into an object file holding eBPF bytecode, along with type information about the program.",
-      change: [{ id: "prog", label: "xdp.o", sub: "bytecode", tone: "default" }], focus: ["src"] },
-    { caption: "libbpf first asks the kernel to create the map the program uses, the per-CPU array `drops`, and then picks up the object file.",
-      add: [{ id: "drops", at: "maps", label: "drops", sub: "per-CPU array", tone: "new" }],
-      change: [{ id: "prog", at: "lib" }], focus: ["lib", "maps"], arrow: { from: "lib", to: "maps", label: "create map" } },
-    { caption: "libbpf calls `bpf(BPF_PROG_LOAD)` to hand the bytecode to the kernel. The verifier walks every path through it. If any path could read out of bounds or fail to end, the load fails here, with a log, and nothing is installed.",
-      change: [{ id: "prog", at: "ver", tone: "accent" }], focus: ["ver"], arrow: { from: "lib", to: "ver", label: "bpf(PROG_LOAD)" } },
-    { caption: "Every path is safe, so the program is accepted. The kernel rewrites some instructions and the JIT compiles the result for this CPU.",
-      change: [{ id: "prog", at: "jit", sub: "compiling", tone: "accent" }], focus: ["jit"], arrow: { from: "ver", to: "jit", label: "accepted" } },
-    { caption: "Loaded, but nothing calls it yet.",
-      change: [{ id: "prog", label: "xdp_drop_9999", sub: "native code", tone: "ok" }], focus: ["jit"] },
-    { caption: "Attaching puts the program on a hook. From now on the driver calls the compiled code for each packet and acts on its verdict.",
-      change: [{ id: "prog", at: "hook" }], focus: ["hook"], arrow: { from: "jit", to: "hook", label: "attach" } },
-  ]}
-/>
+</DeepDive>
 
 </Sub>
 
-<Sub n="5.2" title="The verifier walks every path">
+<SectionHeading n="08" id="lifetime">How long it stays, and who may load it</SectionHeading>
 
-The verifier is an **abstract interpreter**: it runs your program on *descriptions* of data, and for every register at every instruction it keeps a state:
+<Sub n="8.1" title="Programs, links and pins">
 
-| State | What it tracks |
-|---|---|
-| **Type** | `ctx` (the context pointer), `pkt` (a pointer into packet data), `pkt_end`, `map_value_or_null`, `scalar` (a plain number), and a dozen more |
-| **Bounds** | For scalars: signed and unsigned minimum and maximum, for the 64-bit value and its low 32 bits, plus a *tnum*, a mask of which bits are known |
-| **Range** | For packet pointers: how many bytes past this pointer have been proven to lie before `data_end` |
+When bpftrace ended, its programs were gone. When `bpftool` ended, ours kept running until we removed a folder. The rule is that the kernel keeps a program as long as something refers to it.
 
-The drop program lives or dies by the range, which the log calls `r`. At a conditional jump the verifier doesn't pick a side. It pushes one branch onto a stack of paths still to walk, narrows each register's state for the branch it's following ("if `r1 > r2` was false, then r1 is at most r2"), and comes back for the other later. Here's that walk over the drop program:
+An attachment made in the newer way is an object in the kernel too, called a **link**. A link refers to its program, and a program refers to its maps. A process that creates a link gets a file descriptor for it. If the process ends, even in a crash, its descriptors are closed, and the link, the program and the maps go with it. Some tools still use an older way without a link. Then the hook itself keeps the program, for example a cgroup or a network device.
 
-<Scene
-  title="The verifier walking the drop program"
-  regions={[
-    { id: "pkt", label: "The packet's bytes", sub: "what the program will read", col: 0, row: 0, span: 3 },
-    { id: "know", label: "What the verifier has proven", sub: "kept per register", col: 0, row: 1, span: 2 },
-    { id: "stack", label: "Paths still to walk", sub: "the branch stack", col: 2, row: 1 },
-  ]}
-  itemWidth={128}
-  frames={[
-    { caption: "The verifier has no real packet, only a note about each register. The program's `data` pointer starts as a packet pointer with **zero bytes proven** to exist, so reading the Ethernet type field (byte 12) now would be refused.",
-      items: [
-        { id: "eth", at: "pkt", label: "Ethernet", sub: "14 bytes", tone: "dim" },
-        { id: "ip", at: "pkt", label: "IP header", tone: "dim" },
-        { id: "udp", at: "pkt", label: "UDP header", tone: "dim" },
-        { id: "pay", at: "pkt", label: "payload", tone: "dim" },
-        { id: "r", at: "know", label: "data", sub: "proven: 0 bytes", tone: "bad" },
-      ],
-      focus: ["know"] },
-    { caption: "At `if (eth + 1 > data_end)` the verifier can't tell which way a real packet would go, so it will walk both. The branch where the packet is too short (return `XDP_PASS`) goes on the stack for later.",
-      add: [{ id: "s1", at: "stack", label: "XDP_PASS", sub: "too short", tone: "dim" }], focus: ["know", "stack"] },
-    { caption: "On the other branch, `eth + 1` is known to be at or before `data_end`, so **14 bytes are proven**. The Ethernet header, including the type field at byte 12, can now be read.",
-      change: [{ id: "r", sub: "proven: 14 bytes", tone: "ok" }, { id: "eth", tone: "ok" }], focus: ["know", "pkt"] },
-    { caption: "The same pattern repeats for the IP and UDP headers. Each check proves one more header fits, and each pushes another \"too short, pass\" branch onto the stack.",
-      change: [{ id: "r", sub: "proven: headers", tone: "ok" }, { id: "ip", tone: "ok" }, { id: "udp", tone: "ok" }],
-      add: [
-        { id: "s2", at: "stack", label: "XDP_PASS", sub: "not IP/UDP", tone: "dim" },
-        { id: "s3", at: "stack", label: "XDP_PASS", sub: "too short", tone: "dim" },
-      ], focus: ["pkt", "stack"] },
-    { caption: "The program looks up its counter in the map. The answer is either a pointer to the counter or NULL, and the verifier tracks both possibilities. Writing through the pointer is allowed only once `if (n)` has ruled out NULL.",
-      add: [{ id: "n", at: "know", label: "n", sub: "value or NULL", tone: "dirty" }], focus: ["know"] },
-    { caption: "On the branch where `if (n)` was true, `(*n)++` is allowed. This path reaches `return XDP_DROP` and is proven safe.",
-      change: [{ id: "n", sub: "not NULL", tone: "ok" }], focus: ["know"] },
-    { caption: "The verifier pops the next branch off the stack and walks it. The remaining ones reach `return XDP_PASS` almost at once. When the stack is empty, every path has been walked and the program is accepted.",
-      remove: ["s1", "s2", "s3"], focus: ["stack"] },
-  ]}
-/>
+To keep a link without a process, give it a name in `/sys/fs/bpf`. This is called **pinning**, and `autoattach` did it for us.
 
-Here's the main loop at v6.10, with the check behind the failure in section 5.4:
+<Figure caption="What keeps read_ends loaded. Remove the name at the top, and the link, the program and hist are freed. The map start stays until read_begins is removed too, because both programs use it.">
+<Tree nodeWidth={260} root={{ label: "/sys/fs/bpf/readtime/read_ends", sub: "the name", accent: true, children: [
+  { label: "link", sub: "at sys_exit_read", children: [
+    { label: "program", sub: "read_ends", children: [
+      { label: "map start", sub: "also used by read_begins" },
+      { label: "map hist" },
+    ] },
+  ] },
+] }} />
+</Figure>
 
-<SourceRead file="kernel/bpf/verifier.c" repo="torvalds/linux" tag="v6.10" href="https://github.com/torvalds/linux/blob/v6.10/kernel/bpf/verifier.c#L17767">
-
-```c
-static int do_check(struct bpf_verifier_env *env)
-{
-	...
-	for (;;) {
-		...
-		insn = &insns[env->insn_idx];
-		class = BPF_CLASS(insn->code);
-
-		if (++env->insn_processed > BPF_COMPLEXITY_LIMIT_INSNS) {
-			verbose(env,
-				"BPF program is too large. Processed %d insn\n",
-				env->insn_processed);
-			return -E2BIG;
-		}
-
-		state->last_insn_idx = env->prev_insn_idx;
-
-		if (is_prune_point(env, env->insn_idx)) {
-			err = is_state_visited(env, env->insn_idx);
-			if (err < 0)
-				return err;
-			if (err == 1) {
-				/* found equivalent state, can prune the search */
-				...
-				goto process_bpf_exit;
-			}
-		}
-```
-
-</SourceRead>
-
-Two things in those lines explain most of the verifier's behaviour:
-
-1. **`insn_processed` counts steps of the walk, not instructions in the program.** A loop body is counted once per iteration the verifier simulates. `BPF_COMPLEXITY_LIMIT_INSNS` is 1,000,000, defined in `include/linux/bpf.h` with the comment `/* yes. 1M insns */`.
-2. **Pruning is the only thing that keeps this tractable.** At certain instructions, called prune points, `is_state_visited` compares the current register and stack state against states it already proved safe at that instruction. If the current one is a subset (every range inside an old range), this path is safe by the old proof and the walk stops here.
-
-Before it can walk anywhere the verifier needs evidence, and the only evidence it accepts is a comparison in the program. So what happens when the program doesn't supply one?
+A pinned program stays until the name is removed or the machine restarts. If you find a program that you don't know, `sudo bpftool link list` shows the ones attached through a link. For the others try `sudo bpftool cgroup tree` and `sudo bpftool net list`.
 
 </Sub>
 
-<Sub n="5.3" title="Bounds tracking, and the error everyone hits first">
+<Sub n="8.2" title="Who may load a program">
 
-Take the version everybody writes first: read the Ethernet type field without checking that the packet is long enough. Here's the log from `bpftool prog load` on a 6.10 kernel:
+If you try to load ours without `sudo`, the kernel refuses. The message begins like this:
 
 ```text
-0: R1=ctx() R10=fp0
-; struct ethhdr *eth = (void *)(long)ctx->data; @ xdp_bad.c:9
-0: (61) r1 = *(u32 *)(r1 +0)          ; R1_w=pkt(r=0)
-; if (eth->h_proto == 0x0008)        /* htons(ETH_P_IP) on little-endian */ @ xdp_bad.c:10
-1: (71) r2 = *(u8 *)(r1 +12)
-invalid access to packet, off=12 size=1, R1(id=0,off=12,r=0)
-R1 offset is outside of the packet
-processed 2 insns (limit 1000000) max_states_per_insn 0 total_states 0 peak_states 0 mark_read 0
+libbpf: Error in bpf_object__probe_loading():Operation not permitted(1).
 ```
 
-Read `R1_w=pkt(r=0)` as "r1 is a packet pointer, and zero bytes past it are known to exist". Reading byte 12 needs `r` of at least 13, so the load is refused. In the working version, the `if ((void *)(eth + 1) > data_end)` comparison raises `r` to 14 on the fall-through branch, as in the third frame of the animation above. The verifier learns from your `if` statements and from nothing else.
+Since Linux 5.8, a process that isn't run by root needs two <Hover tip="Linux splits the power of root into about forty parts called capabilities. A process can have some of them without being root. Chapter 11 uses them for containers.">capabilities</Hover> to load a tracing program: `CAP_BPF` and `CAP_PERFMON`. For network programs it needs `CAP_BPF` and `CAP_NET_ADMIN`. An ordinary container has none of these.
 
-<Why>Why does this error confuse people?</Why>
-
-Because the fix isn't on the line the log points at. You add a comparison *before* it, in the form the verifier pattern-matches: pointer plus constant against `data_end`.
-
-Once packet reads are safe, the other half of the contract is that every path ends, and that's where the million-step limit from section 2 bites.
+A tracing program can read the kernel's memory, and all data that programs read or write passes through it. Our `slow.bt` could print the content of every file that is read. So the right to load tracing programs is close to being root.
 
 </Sub>
 
-<Sub n="5.4" title="What pruning costs: a loop, counted">
+<SectionHeading n="09" id="failure">Case study: a wrong conclusion in the verifier</SectionHeading>
 
-To put a number on "steps, not instructions", take one loop and compile it with different bounds. Its body is eight eBPF instructions and the whole program is thirteen:
+In March 2020, at the hacking contest Pwn2Own, Manfred Paul started as an ordinary user on a Linux machine and became root. One short function in the verifier had drawn a wrong conclusion about a number. The flaw is known as CVE-2020-8835. Paul [described it afterwards](https://www.zerodayinitiative.com/blog/2020/4/8/cve-2020-8835-linux-kernel-privilege-escalation-via-improper-ebpf-program-verification), and the [commit that fixed it](https://github.com/torvalds/linux/commit/f2d67fec0b43edce8c416101cdc52e71145b5fef) works through an example, which we'll follow.
 
-```c
-#pragma clang loop unroll(disable)
-for (__u32 i = 0; i < N; i++)
-    sum += i * i;
-```
+<Sub n="9.1" title="A wrong conclusion from two limits">
 
-That pragma tells clang not to unroll the loop, so it stays a loop in the bytecode instead of being pasted out `N` times. Before you read the table, a question:
+Registers have 64 bits, but a program can also compare only the lower 32 bits, the low half. The verifier kept a smallest and a largest value for the whole register. After a comparison of the low half, a new function tried to use those two values to learn something about the low half as well.
 
-<Predict
-  q="That 13-instruction program, with N = 130,000. Does it load?"
-  options={[
-    "Yes: it's only 13 instructions",
-    "No: BPF program is too large",
-    "No: loops aren't allowed",
-    "Yes, but it takes minutes",
-  ]}
-  answer={1}
->
-It's rejected. The limit counts steps of the walk, and each iteration of this loop costs eight steps, so N = 130,000 needs over a million. Loops have been allowed since 5.3, and program length has nothing to do with it.
-</Predict>
+On a clock, a time between 2:00 and 4:00 can have any minutes, for example 3:17. The function looked at the minutes of the two ends, found 0 and 0, and concluded that the minutes are always 0.
 
-<Compare
-  cols={["N", "Program size", "Steps the verifier took", "Result"]}
-  rows={[
-    ["1,000", "2 instructions", "–", "Loaded. Clang folded the whole loop into a constant."],
-    ["100,000", "13 instructions", "800,005", "Loaded in 0.07 s"],
-    ["120,000", "13 instructions", "960,005", "Loaded"],
-    ["130,000", "13 instructions", "limit", "BPF program is too large. Processed 1000001 insn"],
-    ["400,000", "13 instructions", "limit", "Rejected after 1.9 s"],
-  ]}
-/>
+In the commit's example the numbers are hexadecimal, and the high half takes the place of the hours.
 
-Since 5.16 the kernel reports the step count in `bpf_prog_info`. For both loaded runs it's exactly **8 × N + 5**.
-
-<Why>Why didn't pruning help?</Why>
-
-`i` is a known constant on each pass, so no two states match and nothing prunes. Every iteration gets simulated, and this body's ceiling is N = 124,999.
-
-Before 5.3 none of this loaded. A control-flow check rejected any loop with `back-edge from insn %d to %d`, and people unrolled loops (made the compiler paste the body out N times) with `#pragma unroll`. Alexei Starovoitov's [bounded loops series](https://lwn.net/Articles/794934/) lifted that for 5.3 by letting the walk go round the loop and trusting the complexity limit to stop it.
-
-The one-million complexity limit, and the end of the 4,096-instruction cap on program size for privileged programs, arrived in 5.2 with [commit c04c0d2b968a](https://github.com/torvalds/linux/commit/c04c0d2b968ac45d6ef020316808ef6c82325a82). Its message says "on typical x86 machine non-debug kernel processes 1M instructions in 1/10 of a second". On a small arm64 virtual machine, reaching the limit took a couple of seconds, so slower cores and debug builds could stretch that a lot.
-
-</Sub>
-
-<Sub n="5.5" title="The rewrite, then the JIT">
-
-A program that passes the walk still isn't run as you wrote it. After the verifier accepts it, the kernel rewrites it, and `bpftool prog dump xlated` shows the result. Two rewrites are visible in the drop program. Clang emitted this for the first two loads:
-
-```text
-1:  r2 = *(u32 *)(r1 + 0x4)      ; ctx->data_end, as a u32 in struct xdp_md
-2:  r3 = *(u32 *)(r1 + 0x0)      ; ctx->data
-```
-
-The kernel runs this:
-
-```text
-; void *data_end = (void *)(long)ctx->data_end;
-   1: (79) r2 = *(u64 *)(r1 +8)
-; void *data     = (void *)(long)ctx->data;
-   2: (79) r3 = *(u64 *)(r1 +0)
-```
-
-`struct xdp_md` is a stable view with 32-bit fields. Underneath is the kernel's own `xdp_buff`, holding 64-bit pointers, and each context access gets rewritten to the real field. The second rewrite is the map lookup: the `bpf_map_lookup_elem` call on a per-CPU array became eleven inline instructions with a bounds check against `max_entries`, and no call at all.
-
-Then the **JIT** turns that into arm64 machine code, 336 bytes for the whole program. bpftool needs a build with LLVM or libbfd to show JIT output (Ubuntu's `linux-tools` package lacks it), but you can read the image out with `bpf_obj_get_info_by_fd` and disassemble it with `objdump -b binary -m aarch64`. Here's the middle of it. The first lines load `data_end` and `data`, add 14 (`0xe`, the Ethernet header) to `data`, compare, and branch away if the packet is too short:
-
-```text
-  40:  f9400401   ldr   x1, [x0, #8]        ; data_end
-  44:  f9400002   ldr   x2, [x0]            ; data
-  4c:  91003800   add   x0, x0, #0xe        ; eth + 1
-  50:  eb01001f   cmp   x0, x1
-  54:  54000648   b.hi  0x11c               ; too short: XDP_PASS
-  ...
-  e8:  d37df0e7   lsl   x7, x7, #3
-  ec:  8b0000e7   add   x7, x7, x0
-  f0:  f94000e7   ldr   x7, [x7]
-  f4:  d538d08a   mrs   x10, tpidr_el1      ; this CPU's per-CPU offset
-  f8:  8b0a00e7   add   x7, x7, x10
- 10c:  f94000e0   ldr   x0, [x7]
- 110:  91000400   add   x0, x0, #0x1        ; (*n)++, no atomic
- 114:  f90000e0   str   x0, [x7]
-```
-
-Later lines find this CPU's slot of the per-CPU counter and increment it, much as you'd write by hand. Each bounds check is one compare and a branch. Finding the counter is a read of `tpidr_el1`, which holds this CPU's offset for per-CPU data, plus an add, and the increment is a plain add and store with no atomic.
-
-<Why>Why bother with a JIT when the kernel has an interpreter?</Why>
-
-An **interpreter** reads bytecode and carries out each instruction itself, in software, working out what to do every time. A JIT does that work once, up front, and leaves the CPU with plain machine code. To feel the gap, here's a small eBPF interpreter with the real instruction layout and opcode bytes. It runs one loop twice: as bytecode through the interpreter, and as the same loop in C compiled to machine code. The loop adds `r1` into `r0` and counts `r1` up to a hundred million, three instructions per pass. Build it with `clang++ -std=c++17 -O2 interp.cpp -o interp`.
-
-<TryIt what="A five-opcode eBPF interpreter against the same loop compiled natively" lang="cpp" toolchain="clang 21 -O2, C++17">
-
-```cpp
-#include <cstdint>
-#include <cstdio>
-#include <chrono>
-
-struct bpf_insn {
-    uint8_t code;
-    uint8_t dst_reg : 4;
-    uint8_t src_reg : 4;
-    int16_t off;
-    int32_t imm;
-};
-static_assert(sizeof(bpf_insn) == 8);
-
-enum : uint8_t {  // real opcode bytes: class | op | source
-    MOV64_K = 0xb7, ADD64_K = 0x07, ADD64_X = 0x0f, JLT_K = 0xa5, EXIT = 0x95,
-};
-
-uint64_t run(const bpf_insn* pc, uint64_t* insns_executed) {
-    uint64_t r[11] = {}, n = 0;
-    for (;; ++pc, ++n) {
-        switch (pc->code) {
-        case MOV64_K: r[pc->dst_reg] = (int64_t)pc->imm; break;
-        case ADD64_K: r[pc->dst_reg] += (int64_t)pc->imm; break;
-        case ADD64_X: r[pc->dst_reg] += r[pc->src_reg]; break;
-        case JLT_K:   if (r[pc->dst_reg] < (uint64_t)pc->imm) pc += pc->off; break;
-        case EXIT:    *insns_executed = n + 1; return r[0];
-        }
-    }
-}
-
-// r0 = 0; r1 = 0; loop: r0 += r1; r1 += 1; if r1 < N goto loop; exit
-const bpf_insn prog[] = {
-    {MOV64_K, 0, 0, 0, 0}, {MOV64_K, 1, 0, 0, 0},
-    {ADD64_X, 0, 1, 0, 0}, {ADD64_K, 1, 0, 0, 1},
-    {JLT_K, 1, 0, -3, 100'000'000}, {EXIT, 0, 0, 0, 0},
-};
-
-int main() {
-    using clk = std::chrono::steady_clock;
-    uint64_t executed = 0;
-    auto t0 = clk::now();
-    uint64_t result = run(prog, &executed);
-    double interp = std::chrono::duration<double>(clk::now() - t0).count();
-
-    // the same loop, compiled natively; the asm keeps clang from folding it to n*(n-1)/2
-    t0 = clk::now();
-    uint64_t a = 0, i = 0;
-    do {
-        a += i; i += 1;
-        asm volatile("" : "+r"(a), "+r"(i));
-    } while (i < 100'000'000);
-    double native = std::chrono::duration<double>(clk::now() - t0).count();
-
-    printf("result %llu, %llu BPF insns executed\n",
-           (unsigned long long)result, (unsigned long long)executed);
-    printf("interpreted: %.2f ns per BPF insn\n", interp / executed * 1e9);
-    printf("native:      %.2f ns per loop-equivalent insn\n", native / (3.0 * 100'000'000) * 1e9);
-    printf("ratio:       %.1fx\n", interp / native);
-}
-```
-
-<Output>
-
-```text
-result 4999999950000000, 300000003 BPF insns executed
-interpreted: 0.81 ns per BPF insn
-native:      0.07 ns per loop-equivalent insn
-ratio:       10.8x
-```
-
-</Output>
-</TryIt>
-
-The sum is right (0 through 99,999,999 adds up to 4,999,999,950,000,000), and the interpreter executed 300,000,003 instructions to get it: two to set up, three per pass, one to exit. Each interpreted instruction took a bit under a nanosecond and each native one about a tenth of that, so the interpreter is roughly ten times slower, give or take. Linux's interpreter uses a computed-goto jump table, which beats this `switch`, but it still pays a dispatch branch per instruction.
-
-Kernels built with `CONFIG_BPF_JIT_ALWAYS_ON=y` leave the interpreter out altogether, so there's no choice to make. That option arrived in early 2018, during the scramble to fix Spectre, a family of CPU flaws in which the processor's guesses about upcoming code leave traces of secret memory behind. An in-kernel interpreter that runs attacker-supplied bytecode is a very convenient Spectre v1 gadget, a piece of code an attacker can use to trick the CPU's speculation into leaking memory ([chapter 44](/topics/44-speculative-execution)).
-
-Packet headers have a layout the network standards fix. A program that reads the kernel's own structures has a harder problem.
-
-</Sub>
-
-<Sub n="5.6" title="BTF and CO-RE: one binary, many kernels">
-
-A tracing program wants to read `task->mm->exe_file` or `sk->__sk_common.skc_daddr`. Those offsets change between kernel versions and configs, so an offset compiled for one kernel reads garbage on another.
-
-<Why>Why not just compile on each host?</Why>
-
-That was BCC's answer, the BPF Compiler Collection, an early toolkit of tracing tools: ship clang and the kernel headers to every host and compile at startup. That's a big dependency, and it burns seconds of CPU on every node at startup.
-
-**BTF** is the fix on the kernel side. It's a compact description of the types of the running kernel, built into it; `/sys/kernel/btf/vmlinux` is about 6 MB on a 6.10 kernel and describes every struct. **CO-RE** ("compile once, run everywhere") is the fix on the program side. Here is one field access, from compile to load:
-
-<StepSequence
-  title="One CO-RE field access, from compile to load"
-  actors={["clang", "libbpf", "kernel BTF", "verifier"]}
-  messages={[
-    { from: 0, to: 0, label: "preserve_access_index", note: "Clang compiles a field access marked with `__builtin_preserve_access_index` (or `BPF_CORE_READ`) into a **relocation that names the field**, a marker meaning 'fix this offset later', instead of hard-coding an offset." },
-    { from: 0, to: 1, label: "ELF + relocations", note: "The object ships to the host as is. No compiler or kernel headers are needed there." },
-    { from: 1, to: 2, label: "read vmlinux BTF", note: "At load, libbpf reads the target kernel's BTF, about 6 MB on a 6.10 kernel." },
-    { from: 2, to: 1, label: "field's offset here", note: "BTF says where that field lives **on this kernel**." },
-    { from: 1, to: 1, label: "patch offsets", note: "libbpf patches each instruction's offset. If the field doesn't exist, the program can test for it with `bpf_core_field_exists` and take another branch." },
-    { from: 1, to: 3, label: "bpf(BPF_PROG_LOAD)", note: "Only then is the program loaded, and checked as normal. BTF also lets the verifier type-check pointers into kernel structs." },
-  ]}
-/>
-
-Andrii Nakryiko's [BPF CO-RE post](https://nakryiko.com/posts/bpf-portability-and-co-re/) from February 2020 is the reference. BTF also lets fentry programs take typed arguments, and Falco made its CO-RE "modern eBPF" driver [the default in 0.38](https://falco.org/blog/falco-0-38-0/): one binary, embedded in Falco, no per-kernel build.
-
-</Sub>
-
-<Sub n="5.7" title="Attaching, and one event firing">
-
-Nothing happens until something attaches the program, and each hook does that differently, which sets the cost differences in section 7.
-
-| Hook | How it's attached |
-|---|---|
-| **XDP** | The driver calls the compiled code directly for each arriving packet, on the raw buffer, before allocating an `sk_buff` |
-| **fentry/fexit** | The kernel builds a small **BPF trampoline** and patches the function's ftrace nop (a placeholder the kernel leaves at the start of its functions for tracing) into a call to it |
-| **kprobe** | A breakpoint instruction at the function (on arm64 without ftrace support; see below) |
-| **Tracepoint** | A call site compiled into the kernel and switched on by a static key, a flag patched into the code so a disabled tracepoint costs almost nothing |
-
-Starovoitov's [2019 series](https://lwn.net/Articles/804937/) introduced the trampoline with "unlike k[ret]probe there is practically zero overhead".
-
-On the arm64 6.10 kernel we're looking at, a kprobe can't use the ftrace nop. With a probe attached, `/sys/kernel/debug/kprobes/list` showed `ffff800080068830  k __arm64_sys_getppid+0x0` with no `[FTRACE]` flag. So each hit of a kprobe on `getppid` (a syscall that returns the parent process's ID and does almost no work) goes like this:
-
-<Steps
-  title="One kprobe hit on arm64, without ftrace"
-  lanes={[
-    { t: "getppid", s: "function entry", icon: "◉" },
-    { t: "BRK", s: "debug exception", icon: "⚠" },
-    { t: "kprobe handler", s: "find the probe", icon: "⌕" },
-    { t: "BPF program", s: "@n = count()", icon: "⚙" },
-    { t: "Single-step", s: "displaced insn", icon: "↦" },
-    { t: "getppid", s: "carries on", icon: "◉" },
-  ]}
-  steps={[
-    [0, "A call reaches `__arm64_sys_getppid`, whose first instruction has been replaced."],
-    [1, "The replacement is a **`BRK` instruction**, which raises a debug exception."],
-    [2, "The exception handler looks up which kprobe owns this address."],
-    [3, "The attached BPF program runs, here just `@n = count()`."],
-    [4, "The original instruction that `BRK` displaced is **single-stepped**: the kernel runs that one instruction on its own and then stops again, so the function behaves as if nothing happened."],
-    [5, "Execution returns to the function. All of that added **+85 ns** to each getppid; an fentry trampoline, a direct call from the ftrace nop, added **+13 ns**."],
-  ]}
-/>
-
-Now the XDP program on real packets. Two arrive: one for port 9999, and one for port 53 (DNS).
-
-<Scene
-  title="One UDP packet dropped, another passed"
-  regions={[
-    { id: "nic", label: "Network card", sub: "hardware", col: 0, row: 0 },
-    { id: "drv", label: "Driver + your XDP program", sub: "kernel, before any sk_buff", col: 1, row: 0, span: 2 },
-    { id: "map", label: "drops", sub: "one slot per CPU", col: 0, row: 1 },
-    { id: "net", label: "Normal network stack", sub: "sk_buff, tc, netfilter, sockets", col: 1, row: 1, span: 2 },
-  ]}
-  itemWidth={112}
-  frames={[
-    { caption: "A UDP packet addressed to port 9999 arrives at the network card. The `drops` array has one slot per CPU, both still at zero.",
-      items: [
-        { id: "p1", at: "nic", label: "UDP :9999", tone: "new" },
-        { id: "c0", at: "map", label: "CPU 0", sub: "0" },
-        { id: "c1", at: "map", label: "CPU 1", sub: "0" },
-      ],
-      focus: ["nic"] },
-    { caption: "The card puts the packet's bytes in memory and the driver picks them up. No `sk_buff` exists yet, so the driver calls the XDP program at once. It checks that each header fits and finds the destination port is 9999.",
-      change: [{ id: "p1", at: "drv", tone: "accent" }], focus: ["drv"], arrow: { from: "nic", to: "drv", label: "into RAM" } },
-    { caption: "The program adds one to its slot in the per-CPU array. This packet is on CPU 0, so only CPU 0's slot changes, and no atomic is needed.",
-      change: [{ id: "c0", sub: "1", tone: "accent" }], focus: ["map"], arrow: { from: "drv", to: "map", label: "+1" } },
-    { caption: "The program returns `XDP_DROP`. The driver recycles the memory and the packet is gone. The normal network stack never saw it.",
-      remove: ["p1"], change: [{ id: "c0", tone: "ok" }], focus: ["drv"] },
-    { caption: "A packet for port 53 goes through the same checks. It isn't port 9999, so the program returns `XDP_PASS` and leaves the counter alone.",
-      add: [{ id: "p2", at: "drv", label: "UDP :53", tone: "accent" }], focus: ["drv"] },
-    { caption: "On `XDP_PASS` the driver builds the `sk_buff` and hands the packet to the normal stack (chapter 10). The counter still reads 1.",
-      change: [{ id: "p2", at: "net", tone: "ok" }], focus: ["net"], arrow: { from: "drv", to: "net", label: "XDP_PASS" } },
-  ]}
-/>
-
-To time the program without a network card, `BPF_PROG_TEST_RUN` runs it on a packet buffer you supply. With the program pinned (saved under a path in the BPF filesystem, so bpftool can find it) and one 9999 packet and one 53 packet saved as files:
-
-```shell
-$ bpftool prog run pinned bpffs/drop data_in udp9999.bin repeat 10000000
-Return value: 1, duration (average): 6ns
-$ bpftool prog run pinned bpffs/drop data_in udp53.bin repeat 10000000
-Return value: 2, duration (average): 6ns
-```
-
-Return value 1 is `XDP_DROP` and 2 is `XDP_PASS`. Repeated runs gave 5 or 6 ns every time. Afterwards the per-CPU map showed 50,000,000 drops on CPU 0 and zero in the other nine slots: five runs of ten million, all on one core, just as only CPU 0's slot moved in the animation. (Ten slots on a four-CPU machine, because a per-CPU map keeps one for every CPU the kernel could ever bring online.)
-
-</Sub>
-
-<SectionHeading n="06" id="failure">Rejections, verifier bugs and the kernel underneath</SectionHeading>
-
-<Sub n="6.1" title="The rejections everyone hits">
-
-You'll meet the verifier mostly as an error at load time. These are the common ones:
-
-| Error | Cause | Fix |
+| | High half | Low half |
 |---|---|---|
-| `invalid access to packet` | A missing or misshapen `data_end` check (section 5.3) | Compare pointer plus constant against `data_end` before the read. Sometimes clang reorders or merges the check into a form the verifier doesn't recognise, and you massage C until the bytecode looks right. |
-| `BPF program is too large. Processed 1000001 insn` | Nearly always an explosion of paths, or a loop whose bound the verifier can't see, and rarely a large program (section 5.4) | `bpf_loop()` (5.17), open-coded iterators or tail calls (one program handing control to another) |
-| `R3 bitwise operator ^= on pointer prohibited` | Pointer arithmetic the verifier won't follow, emitted by clang | Rewrite the C so the bytecode keeps pointers and scalars apart |
-| Stack or helper errors | Over 512 bytes of stack, a helper this program type isn't allowed, or a GPL-only helper without a GPL license section | Move big structs into a map; check the program type's helper list |
+| Smallest value | `0x20` | `0x00000000` |
+| Largest value | `0x40` | `0x00000000` |
+| A value that is possible | `0x30` | `0x00000300` |
+| What the verifier concluded | `0x20` to `0x40` | always `0x00000000` |
 
-That `^=` came from a loop that used the packet length as its bound. Clang computed it with a bitwise trick on the pointer, and there was no `^=` anywhere in the source.
-
-<Callout label="Common mistake" kind="warn">
-Trusting that the verifier saw the loop you wrote. A loop that should have been rejected loaded fine on 6.10, because clang had replaced it with a closed-form formula first. Given a loop clang couldn't fold, the kernel spent 3.0 seconds on a 22-instruction program and then refused it. Disassemble the `.o` with `llvm-objdump` before drawing conclusions.
-</Callout>
-
-It works in reverse too. Adding `volatile` to the loop counter, to stop clang unrolling it, made even N = 1,000 fail after 4.8 seconds. A 32-bit spill to the stack probably loses the verifier's precise tracking of `i`, though that's unproven.
-
-All of those are the verifier being too strict. Sometimes it's too lenient.
+The program had just tested that the low half is between `0x200` and `0x400`. The verifier's conclusion was wrong for every value that could get past the test.
 
 </Sub>
 
-<Sub n="6.2" title="When the verifier is wrong">
+<Sub n="9.2" title="From a wrong number to root">
 
-The verifier's bounds arithmetic is the security boundary. If it believes a register is in [0, 8] and at runtime it holds 4096, a "proven" load reads kernel memory. That has happened more than once:
+Put this into our program. (This is our own illustration.) Suppose the slot is that low half. The verifier is sure that it is 0, so it allows `hist[slot]++`. When the program runs, the slot is `0x300`, which is 768, and the program writes at byte 768 × 8 = 6,144 of an array with 256 bytes. The verifier had already accepted this step, so the program has no check of its own. (<Hover tip="For programs from ordinary users, Linux also limited such calculations at run time. Paul's write-up explains how the attack got past that.">A second protection</Hover> didn't help either.)
 
-- **[CVE-2020-8835](https://www.thezdi.com/blog/2020/4/8/cve-2020-8835-linux-kernel-privilege-escalation-via-improper-ebpf-program-verification).** Manfred Paul at Pwn2Own 2020. The narrowing of 32-bit bounds in `__reg_bound_offset32` was wrong, so a sequence of 32-bit operations left a register holding a value outside its tracked range. An ordinary user could become root on kernels from 5.5 until the fix.
-- **[CVE-2021-3490](https://www.openwall.com/lists/oss-security/2021/05/11/11).** Manfred Paul again, via ZDI: ALU32 bounds for AND, OR and XOR weren't updated correctly, which turned into out-of-bounds reads and writes. Fixed in commit 049c4e13714e for 5.13.
-
-<Why>Why could an ordinary user exploit these?</Why>
-
-Both needed nothing but a socket filter, the oldest kind of BPF program, which a process attaches to its own socket to choose which packets it receives. Any user could load one, since filtering your own socket seemed harmless. Then that ability was taken away. `CONFIG_BPF_UNPRIV_DEFAULT_OFF` appeared in 5.13 and became [`default y` in 5.16](https://github.com/torvalds/linux/blob/v5.16/kernel/bpf/Kconfig). It sets `kernel.unprivileged_bpf_disabled` to 2, which is off, though root can turn it back on. Ubuntu [shipped that default](https://discourse.ubuntu.com/t/unprivileged-ebpf-disabled-by-default-for-ubuntu-20-04-lts-18-04-lts-16-04-esm/27047) from 21.10 and backported it to its LTS kernels in March 2022.
-
-<Callout label="Common mistake" kind="warn">
-Assuming every kernel has that default. Docker Desktop's Linux VM has the option unset, and `/proc/sys/kernel/unprivileged_bpf_disabled` reads **0** there, so unprivileged BPF is on in the VM a lot of developers run containers in. Blast radius is a development VM, but check yours.
-</Callout>
+An attacker who can read and write outside a map can work towards the place where the kernel notes which user a process belongs to. At that time, no special right was needed. Since Linux 4.4, any user could load a filter for their own network connections, which is one type of eBPF program, unless the administrator or the distribution had turned this off.
 
 </Sub>
 
-<Sub n="6.3" title="When the kernel under the verifier is wrong">
+<Sub n="9.3" title="The fix, and today's verifier">
 
-Verifier code is kernel code, and it can crash too. In May 2024 Red Hat published a [solution note](https://access.redhat.com/solutions/7068083) for RHEL 9.4: loading CrowdStrike Falcon's eBPF program panicked kernels from 5.14.0-410 onward, in the verifier's `backtrack_insn`. Nothing was wrong with the program. The bug was in the RHEL kernel's verifier, and a later 9.4 kernel fixed it. That was two months before the Windows outage this chapter opened with, from the same vendor.
+The function was removed on 30 March 2020, and the fix reached Linux 5.6.1, 5.5.14 and 5.4.29. In Linux 5.7 the verifier began to keep a separate smallest and largest value for the low half. We gave Linux 6.12 the example from the commit, and its limits for the low half were right.
 
-So "an eBPF agent can't crash the kernel" holds for what the program does while it runs. It doesn't hold for the kernel code that checks the program, JITs it or implements the helpers it calls. That's ordinary kernel C, and it can panic like any other.
+<DeepDive kind="detail" title="How was the flaw found, and what does Linux 6.12 say?" answer="Two people met it independently. Today the verifier gives the right limits for the low half.">
 
-</Sub>
+Manfred Paul wasn't the only one. The commit names Anatoly Trosinenko, who had tested the verifier with random programs until one of them made the kernel hang. The verifier had concluded that one part of that program could never run, but it did run.
 
-<SectionHeading n="07" id="cost">What it costs when it fires</SectionHeading>
+This program narrows a number down as in the commit's example, and then does nothing with it. Clang can take eBPF instructions directly. `call 5` returns the time, a number of which the verifier knows nothing. `w1` stands for the low half of `r1`.
 
-<Sub n="7.1" title="Six ways to watch one syscall">
+```c
+// range.bpf.c
+#include <linux/bpf.h>
+#include <bpf/bpf_helpers.h>
 
-Each time a hook fires, the kernel pays to get into the program and back out, and then the program itself runs. To see that cost, attach a counter to a syscall that does almost no work, so the probe is most of the difference. `getppid`, from section 5.7, is one. (Chapter 07 found that `getpid` is sometimes not a syscall at all, so the benchmark calls `syscall(SYS_getppid)` directly.)
-
-Each probe below just counts, `@n = count()`. Absolute values change from machine to machine, and the ordering is what carries over.
-
-Which probe do you expect to add the least: kprobe, kretprobe, tracepoint or fentry? On an arm64 kernel a kprobe is a debug exception and fentry is a direct call into a trampoline, so fentry should win, and the table shows by how much.
-
-<Compare
-  cols={["Attached", "ns per getppid", "Added by the probe", "How it's hooked"]}
-  rows={[
-    ["Nothing", "93", "–", "Baseline"],
-    ["fentry", "106", "+13 ns", "BPF trampoline via ftrace"],
-    ["tracepoint sys_enter_getppid", "115", "+22 ns", "Syscall tracepoint slow path"],
-    ["fexit", "144", "+51 ns", "Trampoline that calls the function itself"],
-    ["kprobe", "178", "+85 ns", "BRK debug exception"],
-    ["kretprobe", "228", "+135 ns", "BRK on entry plus return-address hijack"],
-  ]}
-/>
-
-A kprobe nearly doubled the syscall, and an fentry probe on the same function added about a sixth as much. For anything that fires a million times a second, prefer tracepoints and fentry, and measure a kprobe or kretprobe before you ship it.
-
-One row is odd. fexit costs four times what fentry does, +51 ns against +13 ns on the same function. Some gap is expected, since an fexit trampoline has to call the original function, save its return value and then run the program, where fentry runs the program and jumps back. But that's a few instructions, not 38 ns. Something arm64-specific in how the trampoline saves registers or signs return addresses is probably the cause, but that's unproven. `perf record` with fexit attached would show where the cycles land, and the same benchmark on x86 would show whether it's arm64 at all.
-
-Published numbers agree on the shape. Brendan Gregg's figures for *BPF Performance Tools* (Linux 4.15, i7-8650U), tabulated by [Piotrowski at AsiaBSDCon 2024](https://papers.freebsd.org/2024/asiabsdcon/piotrowski-Benchmarking-Performance-Overhead-of-DTrace-on-FreeBSD-and-eBPF-on-Linux.files/piotrowski-Benchmarking-Performance-Overhead-of-DTrace-on-FreeBSD-and-eBPF-on-Linux-paper.pdf), put a kprobe at 78 ns per event, a kretprobe at 217 ns, a tracepoint at 99 ns and a uprobe at 1,317 ns. Piotrowski's own rerun (Linux 5.4, Xeon Gold 6226R, bpftrace 0.17) got 56, 199, 74 and 1,085 ns. A uprobe on `malloc` would pay that last number on every allocation, because each hit traps from user space into the kernel, so think twice before attaching one. Those are costs for tracing, where the program watches and the event carries on. A packet filter changes the question.
-
-</Sub>
-
-<Sub n="7.2" title="What an XDP drop costs">
-
-For packets the unit is the packet rate. A **Mpps** is a million packets per second, and the time per packet is one divided by that. Here's the drop program's own time next to the whole cost of an XDP drop and two alternatives:
-
-<Estimate
-  rows={[
-    { label: "The drop program, one packet", math: "BPF_PROG_TEST_RUN, 10M repeats", value: "5–6 ns" },
-    { label: "XDP drop, whole path, one core", math: "24 Mpps → 1 / 24M", value: "41.7 ns" },
-    { label: "DPDK (user-space packet toolkit) drop, one core", math: "43.5 Mpps → 1 / 43.5M", value: "23.0 ns" },
-    { label: "iptables raw-table drop (firewall), one core", math: "4.8 Mpps → 1 / 4.8M", value: "208 ns" },
-  ]}
-  result={{ label: "Program share of an XDP drop", value: "≈ 12–14%; the driver is the rest" }}
-/>
-
-The 24, 43.5 and 4.8 Mpps figures are from the [XDP paper](https://dl.acm.org/doi/10.1145/3281411.3281443) (Høiland-Jørgensen et al., CoNEXT 2018; Xeon E5-1650 v4 at 3.6 GHz, ConnectX-5 100 Gbit). XDP scaled linearly until the PCI bus ran out at 115 Mpps, and the regular stack with conntrack loaded managed 1.8 Mpps. The 5–6 ns for the program skips the driver and comes from different hardware, so the share is a back-of-envelope ratio.
-
-Receiving the packet (the card copying it into memory, the driver's bookkeeping, recycling the memory) is most of an XDP drop. Cloudflare's Marek Majkowski found the same ordering in [2018](https://blog.cloudflare.com/how-to-drop-10-million-packets/), on different hardware: 1.688 Mpps for an iptables raw-table drop, 1.8 Mpps for tc, and 10 Mpps for XDP.
-
-<Picture
-  src="/images/chapters/48-ebpf/xdp-drop-rate-by-cores.png"
-  alt="Line chart of packet drop rate in millions of packets per second against number of CPU cores for DPDK, XDP, Linux raw and Linux conntrack"
-  caption="The XDP paper's drop test. On one core XDP drops about 24 million packets a second, DPDK about 43, and the normal stack about 5 with a raw-table rule and under 2 with connection tracking. XDP keeps climbing with each core added."
-  credit="Figure: Høiland-Jørgensen et al., The eXpress Data Path (CoNEXT 2018), CC BY-SA 4.0"
-  href="https://github.com/tohojo/xdp-paper"
-/>
-
-A well-placed hook costs a few tens of nanoseconds, and an XDP program throws a packet away several times more cheaply than the firewall can. Large companies have built products on those numbers, as section 8 shows.
-
-</Sub>
-
-<SectionHeading n="08" id="in-the-wild">Where eBPF runs in production</SectionHeading>
-
-<Picture
-  src="/images/chapters/48-ebpf/ebpf-ecosystem.png"
-  alt="Layered diagram: use cases at the top, eBPF projects such as bcc, Cilium, Falco, Katran and Pixie, then SDKs for several languages, then the kernel runtime with verifier and JIT, maps and helper API"
-  caption="The eBPF project's own picture of the stack. The kernel runtime from this chapter (verifier, JIT, maps, helpers) is at the bottom, libraries for C, Go, Rust and other languages sit above it, and the tools, including Cilium, Katran and Falco from the cards below, sit on top."
-  credit="Image: the eBPF.io authors, CC BY 4.0, from ebpf.io"
-  href="https://ebpf.io/what-is-ebpf/"
-/>
-
-<CardGrid>
-  <WildCard name="Cloudflare: L4Drop and Magic Transit" verdict="The most-cited production XDP story, and a later choice to keep customer eBPF out of the kernel.">
-    [L4Drop](https://blog.cloudflare.com/l4drop-xdp-ebpf-based-ddos-mitigations/)
-    (November 2018) compiles DDoS (a flood of traffic meant to knock a server over) rules to C, then to XDP. During one attack it
-    dropped over 8 million packets a second while CPU rose about 10%.
-    [Magic Transit](https://blog.cloudflare.com/magic-transit-network-functions/)
-    sends customer traffic "through our XDP- and iptables-based DoS detection".
-    When Cloudflare let customers upload their own eBPF in 2026
-    ([Programmable Flow Protection](https://blog.cloudflare.com/programmable-flow-protection)),
-    it checked the programs and then ran them in user space, outside the kernel.
-  </WildCard>
-  <WildCard name="Cilium replacing kube-proxy" verdict="Where most Kubernetes engineers first run eBPF without writing any.">
-    kube-proxy turns Services into iptables rules that every new connection
-    walks. Cilium's [kube-proxy replacement](https://docs.cilium.io/en/stable/network/kubernetes/kubeproxy-free/)
-    uses BPF hash maps at tc, plus a cgroup hook on `connect()` that picks a
-    backend and rewrites the destination before a packet exists, so there's no
-    per-packet NAT.
-  </WildCard>
-  <WildCard name="Meta: Katran" verdict="An L4 load balancer that shares its hosts with the services behind it.">
-    [Open-sourced May 2018](https://engineering.fb.com/2018/05/22/open-source/open-sourcing-katran-a-scalable-network-load-balancer/),
-    replacing an IPVS-based balancer. XDP picks a backend with an extended
-    Maglev hash (a lookup table that keeps each flow on the same backend) and
-    IP-in-IP encapsulates (wraps each packet in another IP packet addressed to
-    the chosen backend), varying the outer source IP per flow so receive-side
-    scaling, the card spreading flows across CPUs, spreads the load. No busy
-    polling, so it idles near zero CPU.
-  </WildCard>
-  <WildCard name="Netflix and Brendan Gregg" verdict="Why bpftrace and the BCC tools exist in the form they do.">
-    Gregg's [BPF Performance Tools](https://www.brendangregg.com/bpf-performance-tools-book.html)
-    (2019), written while he was at Netflix, has more than 150 tools
-    (`biolatency`, `execsnoop`, `tcplife`). Many ship in Ubuntu's `bpfcc-tools`.
-  </WildCard>
-  <WildCard name="Falco and Tetragon" verdict="Detection first, then enforcement from inside the kernel.">
-    [Falco 0.38](https://falco.org/blog/falco-0-38-0/) made its CO-RE ring-buffer
-    driver the default, with no kernel module to build.
-    [Tetragon](https://isovalent.com/blog/post/2022-05-16-tetragon/) (open-sourced
-    May 2022) matches policy in-kernel and can send `SIGKILL` or override a
-    function's return value before the action completes, with no round trip
-    to userspace.
-  </WildCard>
-  <WildCard name="CrowdStrike, 19 July 2024" verdict="eBPF bounds what the content can do, and leaves the kernel code around it as it was.">
-    Channel File 291, from the start of this chapter, supplied 21 input
-    fields to a Windows kernel driver's content interpreter that expected 20.
-    That out-of-bounds read crashed
-    [about 8.5 million Windows machines](https://blogs.microsoft.com/blog/2024/07/20/helping-our-customers-through-the-crowdstrike-outage/)
-    ([CrowdStrike's RCA](https://www.crowdstrike.com/wp-content/uploads/2024/08/Channel-File-291-Incident-Root-Cause-Analysis-08.06.2024.pdf)).
-    An eBPF program that passes the verifier can't make that kind of unchecked
-    read, since every access is proven in bounds before it runs. But two months
-    earlier, Falcon's Linux eBPF sensor had panicked RHEL 9.4 through a kernel
-    verifier bug (section 6.3). eBPF moves the risk into a smaller, shared,
-    heavily reviewed piece of kernel code, and leaves some of it there.
-  </WildCard>
-</CardGrid>
-
-<SectionHeading n="09" id="operating">Watching it on a real machine</SectionHeading>
-
-<Sub n="9.1" title="Seeing what's running">
-
-The counter from section 1 is also the first thing to reach for on a server. Counting every syscall tells you who is busy. Here it counts by process name for five seconds:
-
-```shell
-$ bpftrace -e 'tracepoint:raw_syscalls:sys_enter { @[comm] = count(); }
-               interval:s:5 { exit(); }'
-...
-@[systemd-journal]: 2866
-@[python3]: 3076
-@[(s12-echo)]: 5252
-@[systemctl]: 8654
-@[systemd]: 14961
-@[8]: 21006
-@[negdent]: 1000027
+SEC("socket")
+int range(void *ctx)
+{
+    asm volatile("call 5;"
+                 "r1 = r0;"
+                 "r2 = 0x4000000000 ll;"
+                 "r3 = 0x2000000000 ll;"
+                 "if r1 > r2 goto +4;"
+                 "if r1 < r3 goto +3;"
+                 "if w1 > 0x400 goto +2;"
+                 "if w1 < 0x200 goto +1;"
+                 "r4 = r1;"
+                 "r4 = 0;"
+                 ::: "r0", "r1", "r2", "r3", "r4", "r5");
+    return 0;
+}
 ```
 
-Here `negdent` made a million syscalls in five seconds, far more than anything else.
-
-The next one answers "how long do `read` calls take?" It records the time at the start of each `read` and, at the end, adds the elapsed time to a histogram in microseconds. It ran while `dd` read 64 KB blocks from `/dev/zero` in a loop:
-
 ```shell
-$ bpftrace -e 'tracepoint:syscalls:sys_enter_read { @start[tid] = nsecs; }
-    tracepoint:syscalls:sys_exit_read /@start[tid]/ {
-      @usecs = hist((nsecs - @start[tid]) / 1000); delete(@start[tid]); }
-    interval:s:5 { exit(); }'
-@start[194852]: 384591934090
-@start[151]: 386715091716
-@usecs:
-[0]                 2851 |@@@@                                                |
-[1]                  771 |@                                                   |
-[2, 4)             36457 |@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@|
-[4, 8)              6199 |@@@@@@@@                                            |
-[8, 16)             2214 |@@@                                                 |
-[16, 32)             250 |                                                    |
+clang -O2 -g -target bpf -mcpu=v3 \
+  -I/usr/include/$(uname -m)-linux-gnu \
+  -c range.bpf.c -o range.bpf.o
+sudo bpftool -d prog loadall range.bpf.o /sys/fs/bpf/range
+sudo rm -r /sys/fs/bpf/range
 ```
 
-The 2–4 µs bucket is `dd` zeroing 64 KB per read. The stray `@start` lines are reads still in flight when the script exited, and `END { clear(@start); }` removes them. The long tail (cut here) probably reached the 1–2 ms bucket, which on a busy system is most likely the scheduler.
+This is what the verifier knows after the two tests of the low half, with the line broken up:
 
-For programs that are already loaded, such as the ones a security agent installed, `bpftool` shows what's there:
-
-```shell
-# Which programs are loaded, and how big are they after rewriting and JIT? (sections 5.2, 5.5)
-bpftool prog list
-bpftool prog show id 194 --json            # includes the verifier's step count on newer bpftool (section 5.4)
-bpftool prog dump xlated id 194            # after the verifier's rewrites (section 5.5)
-bpftool prog dump jited id 194             # needs a bpftool built with LLVM or libbfd
-
-# What did the program count? (sections 4.2 and 5.7)
-bpftool map dump name drops                # per-CPU values, one per CPU
-
-# What can this kernel do? (section 4.3)
-bpftool feature probe kernel               # program types, helpers, JIT config
-
-# What does each program cost? (section 7)
-sysctl kernel.bpf_stats_enabled=1          # then run_time_ns / run_cnt per program
+```text
+9: (a6) if w1 < 0x200 goto pc+1
+   R1=scalar(smin=umin=0x2000000200, smax=umax=0x4000000000,
+             smin32=umin32=512, smax32=umax32=1024, ...)
 ```
 
-People forget the last one. With stats on, `bpftool prog show` reports how many times each program ran and its total time, which is how you find a security agent's kprobe eating a few percent of your cores. It adds a clock read or two per invocation, so it's off by default. If a tool silently stops working after a kernel upgrade, suspect a kprobe on a function that was inlined or renamed. If you find non-root users loading BPF, `unprivileged_bpf_disabled` is 0, and you should set it to 1 or 2 in the host image.
+`umin32` and `umax32` are the limits of the low half. 512 is `0x200`, and 1024 is `0x400`.
+
+</DeepDive>
+
+The code added in Linux 5.7 had a mistake of its own, [CVE-2021-3490](https://www.openwall.com/lists/oss-security/2021/05/11/11), found by the same researcher and fixed in 2021. The verifier of Linux 6.12 has more than 22,000 lines, and it probably still has mistakes. So the kernel's authors also reduced who can reach it. Since [Linux 5.16](https://github.com/torvalds/linux/blob/v5.16/kernel/bpf/Kconfig), a kernel built with the default settings lets only processes with the capabilities from section 8 load programs. You can look at the setting:
+
+```shell
+$ cat /proc/sys/kernel/unprivileged_bpf_disabled
+2
+```
+
+2 means that ordinary users can't load programs, and root can change that. 1 means the same until the next restart. If you see 0 on a machine that several people or untrusted programs use, set it to 1 or 2.
 
 </Sub>
 
-<SectionHeading n="10" id="summary">Summary</SectionHeading>
+<SectionHeading n="10" id="operating">Looking at a real machine</SectionHeading>
 
-1. **eBPF runs your code in the kernel only after proving it safe.** The verifier checks memory access, termination and allowed calls once, at load, which is how the counter in section 1 got into a running kernel.
-2. **Safe means the kernel survives.** A program that drops every packet passes the verifier and still takes your service down.
-3. **A program is eight-byte instructions over eleven registers, with a map for anything it must remember.** Per-CPU maps let a counter skip atomics.
-4. **The verifier walks every path and learns bounds only from your comparisons.** `invalid access to packet` means a `data_end` check is missing, and the million-step limit counts steps of the walk, so a 13-instruction loop stops loading near N = 125,000.
-5. **Hooks differ by an order of magnitude.** fentry added 13 ns to a syscall, a kprobe 85 ns and a kretprobe 135 ns, and the driver does most of the work in an XDP drop.
-6. **The verifier is attack surface.** Two bounds-tracking CVEs are why unprivileged BPF is off by default from 5.16, and a verifier bug has panicked a production kernel.
+<Figure caption="Which tool to start with.">
+<Tree nodeWidth={146} root={{ label: "eBPF on a server", accent: true, children: [
+  { label: "I have a question", children: [
+    { label: "bpftrace -l", sub: "which hooks exist?" },
+    { label: "bpftrace -e", sub: "count or time it" },
+  ] },
+  { label: "What is loaded?", children: [
+    { label: "bpftool prog list", sub: "the programs" },
+    { label: "bpftool link list", sub: "hooks with a link" },
+    { label: "bpftool cgroup tree", sub: "or net list: no link" },
+  ] },
+] }} />
+</Figure>
 
-<SectionHeading n="11" id="build">Build this</SectionHeading>
+**Asking a question.** The first command lists the matching hooks and their arguments. The second makes a histogram of the shop's reads, with the slots doubling in width. The shop has to be running. We left out the bars that bpftrace draws.
 
-**Write an XDP drop filter, then fight the verifier on purpose.**
+```shell
+sudo bpftrace -lv 'fentry:vfs_read'
+sudo bpftrace -e '
+  fentry:vfs_read /pid == $1/ { @t[tid] = nsecs; }
+  fexit:vfs_read /@t[tid]/ {
+    @us = hist((nsecs - @t[tid]) / 1000); delete(@t, tid); }
+  interval:s:3 { exit(); }
+  END { clear(@t); }' $SHOP
+```
 
-- Write the port-9999 filter from section 5 with a `PERCPU_ARRAY` counter. Compile with `clang -O2 -g -target bpf` and load it with `bpftool prog load`.
-- Delete the first `data_end` check and read the log. Then put it back with `>=` instead of `>` and see whether the verifier still accepts it (think about it first).
-- Time it with `bpftool prog run ... repeat 10000000`, then attach it to a veth pair (a virtual network cable between two interfaces) and send UDP with `iperf3 -u`. Do the counter and `iperf3` agree?
-- Loop over the payload bytes, find where the verifier gives up, then rewrite with `bpf_loop()` and watch the step count drop.
+```text
+@us:
+[0]              1610122
+[1]                   28
+[2, 4)                 5
+[4, 8)               109
+[8, 16)              659
+[16, 32)           13422
+[32, 64)            2211
+[64, 128)              4
+[128, 256)             1
+```
 
-<SectionHeading n="12" id="interview">Interview questions</SectionHeading>
+The few reads between the two groups vary from run to run, as in section 5.
+
+**What does a program cost?** The kernel can count how often each program runs and how long it takes. This setting is for the whole machine and costs a little time itself, so it is off by default. Load our two programs again, and turn it on for 5 seconds:
+
+```shell
+sudo bpftool prog loadall readtime.bpf.o \
+  /sys/fs/bpf/readtime autoattach
+sudo sysctl kernel.bpf_stats_enabled=1
+sleep 5
+sudo bpftool prog list
+sudo sysctl kernel.bpf_stats_enabled=0
+sudo rm -r /sys/fs/bpf/readtime
+```
+
+For each program, `bpftool` now also shows `run_time_ns` and `run_cnt`. Divide the first by the second. In a separate run of about 4 seconds, `read_ends` took 71,083,303 ns for 1,572,521 runs, which is 45 ns each, and `read_begins` took 49 ns. Together that is 94 ns, most of the 0.10 microseconds from section 5. The counting itself adds a little time.
+
+| What you see | Likely cause | What to do |
+|---|---|---|
+| `invalid mem access 'map_value_or_null'` | A lookup result is used without a test for 0 | Test it first |
+| `unbounded`, or `invalid access to packet` | The verifier doesn't know the limits of a number or a packet | Test the limits before the access |
+| `BPF program is too large` | Too many rounds or paths | Fewer rounds, or `bpf_loop` |
+| A tool shows nothing after a kernel update | The function it used was renamed, or is now built into its caller | Look for it with `bpftrace -l` |
+| A service got slower after a new agent was installed | A costly hook on a path that runs very often | `run_cnt` and `run_time_ns` |
+
+<SectionHeading n="11" id="summary">Summary</SectionHeading>
+
+1. eBPF lets you add a small program to a running kernel. It runs at a hook, such as the beginning or the end of a system call.
+2. Counting inside the kernel made one request of our shop 0.10 microseconds slower. Copying two records for each read out of the kernel took almost twice as much and filled a file of 500 MB, and stopping the shop with `strace` took about 110 microseconds.
+3. The verifier follows every path before the program is loaded. It keeps the kind and the limits of each value, and refuses what it can't show to be safe.
+4. The JIT compiler turns an accepted program into machine code, so it runs like any other kernel function.
+5. Maps keep data between runs. A ring buffer sends single records to user mode, and BTF gives the positions of fields on this kernel.
+6. The cost depends on the hook and on how often it is reached. On our machine fentry added 4 ns and a kprobe 92 ns.
+7. Safe means that the kernel isn't damaged. A program can still drop all your packets or read private data, and the verifier itself has had mistakes. Few users should have the right to load programs.
+
+<SectionHeading n="12" id="build">Build this</SectionHeading>
+
+**Measure another system call of the shop.** Use a Linux test machine with root and the packages from section 1. Start the shop first. Compile again after each change, and remove the old programs before you load new ones.
+
+1. Load `readtime.bpf.o` from section 5 and look at the array yourself.
+2. Change the program so that it measures `openat`. The hooks are `sys_enter_openat` and `sys_exit_openat`. One request in 100 has a slow read. Does one open in 100 take long too?
+3. Most values fall into slot 0. Change the width of a slot to 100 ns. How many slots do you need for reads of up to 40 microseconds? Raise the limit in the `if` first, leave the array at 32, and see what the verifier says. Then do the opposite: a larger array with the old limit. Find out why that loads, and what is wrong with the result.
+4. Remove `if (!t0) return 0;`, load it, and find the line in the verifier's notes where it says what `t0` can be.
+5. Count how often each program on the machine calls `read`, with `sudo bpftrace -e 'tracepoint:syscalls:sys_enter_read { @[comm] = count(); }'`. Press Ctrl-C to stop.
+
+In step 3 you need 400 slots. With the old limit of 31 every access is inside the array, so the verifier has nothing to refuse, but all reads of more than 3.1 microseconds are counted in slot 31.
+
+<SectionHeading n="13" id="interview">Interview questions</SectionHeading>
 
 <QA level="beginner" q="What does the eBPF verifier guarantee, and what doesn't it?">
-It guarantees in-bounds memory access for each pointer's type, termination within the complexity limit, and only the helpers the program type allows. It doesn't promise correctness, cost or harmlessness to your service: an XDP program that drops everything is perfectly safe. It also doesn't protect you from bugs in the verifier itself or in the kernel code a program calls.
+It makes sure that a program only uses memory it may use, that it ends, and that
+it only calls the functions its type allows. It does this before the program is
+loaded, for every possible path.
+
+It doesn't know whether the program does what you want. A program that drops all
+packets is accepted. And the verifier is code too, with mistakes of its own, such
+as CVE-2020-8835.
 </QA>
 
-<QA level="beginner" q="Why do XDP programs have to compare against data_end before reading a header?">
-The verifier tracks how many bytes past each packet pointer are proven to exist, and only a comparison against `data_end` raises that number. Without it you get `invalid access to packet`. The check matters at runtime too, since a truncated packet can be shorter than a header.
+<QA level="intermediate" q="Why does an XDP program have to compare against data_end before it reads a header?">
+The sender decides how long a packet is, so it can be shorter than the headers.
+Without the comparison, the verifier doesn't know that the bytes exist, and it
+refuses the program with `invalid access to packet`. The box in section 7 has such a
+program.
 </QA>
 
-<QA level="intermediate" q="A 15-instruction program fails with 'BPF program is too large. Processed 1000001 insn'. How?">
-It's the walk that's limited, not program size. Loops are simulated once per iteration, and branches multiply paths unless pruning finds an equivalent state. A 13-instruction program whose loop body is eight instructions costs exactly 8N + 5 steps, so it fails at N = 125,000. Fixes: `bpf_loop()`, iterators, or tail calls.
+<QA level="intermediate" q="A 13-instruction program fails with 'BPF program is too large. Processed 1000001 insn'. How?">
+The limit counts the steps of the verifier. It follows a loop round by round, so
+a loop with 8 instructions and 130,000 rounds needs more than a million steps.
+Many paths can have the same effect. Use fewer rounds, or let the helper
+`bpf_loop` run the loop.
 </QA>
 
-<QA level="intermediate" q="kprobe or fentry for a hot kernel function, and why?">
-fentry, if the kernel has BTF and trampolines. A kprobe hits a breakpoint exception (on arm64 a BRK) and the handler has to find and run the probe, while fentry is a direct call into a generated trampoline from the function's ftrace nop. On a getppid benchmark a kprobe added about 85 ns and fentry about 13 ns.
+<QA level="intermediate" q="kprobe or fentry for a kernel function that runs very often, and why?">
+fentry, if the kernel supports it for this function. The kernel jumps to the
+program almost directly, while a kprobe causes a fault each time on many
+machines. In this chapter's test on ARM, fentry added 4 ns to a call and a kprobe
+added 92 ns.
+
+If you need a place in the middle of a function, only a kprobe can do it.
 </QA>
 
-<QA level="intermediate" q="Why use a per-CPU array for a packet counter?">
-A shared counter needs an atomic add, and the cache line bounces between every core that increments it. Per-CPU slots make it a plain load, add and store, and user space sums the slots when it reads.
+<QA level="intermediate" q="Why use a per-CPU map for a counter?">
+If several cores add to one counter, they need an atomic addition, and the memory
+that holds the counter has to move from core to core. With a copy for each core,
+a normal addition is enough. The reader adds up the copies.
 </QA>
 
 <QA level="deep" q="What problem does CO-RE solve, and how does it work?">
-Struct layouts differ across kernels, so a program built against one kernel's headers reads garbage on another. With CO-RE, clang records field accesses as relocations, the kernel publishes its types as BTF, and libbpf patches offsets at load time. One binary, many kernels, no compiler on the host.
+Tracing programs read the kernel's structures, and the positions of the fields
+change between versions. With CO-RE the compiler stores the name of each field it
+used. When the program is loaded, libbpf looks up the position in the running
+kernel's BTF and corrects the instruction. So one compiled file works on many
+kernels, and the servers need no compiler.
 </QA>
 
-<QA level="deep" q="Why is unprivileged eBPF disabled by default on modern kernels?">
-Because the verifier is the security boundary and it has had exploitable bugs. CVE-2020-8835 and CVE-2021-3490 were both bounds-tracking errors in 32-bit arithmetic that let an unprivileged socket filter read and write kernel memory. There's also a Spectre angle: attacker-controlled code running in the kernel makes speculation gadgets easy. `CONFIG_BPF_UNPRIV_DEFAULT_OFF` became default y in 5.16.
+<QA level="deep" q="Why can't ordinary users load eBPF programs on most systems today?">
+Because then only the verifier protects the kernel's memory from any user, and it
+has had mistakes. In CVE-2020-8835 and CVE-2021-3490 it had wrong
+limits for the lower 32 bits of a number, and an ordinary user could become root.
+Unprivileged programs could also help with attacks on speculative execution. The
+kernel's default changed in Linux 5.16.
 </QA>
 
-<QA level="deep" q="Could an eBPF-based agent have caused the CrowdStrike outage?">
-Not by that mechanism. Windows crashed because of an unchecked out-of-bounds read in a kernel driver's content interpreter, and the verifier rejects any eBPF program that could make an unproven read. But eBPF agents run on top of kernel code that can still be buggy: in May 2024 Falcon's eBPF sensor panicked RHEL 9.4 in the verifier itself. And a program that passes the verifier can still drop all traffic or kill processes by policy. Smaller risk, not zero.
+<QA level="deep" q="In July 2024 a security product crashed millions of Windows machines. Could an eBPF program do the same on Linux?">
+Not in the same way. [CrowdStrike's analysis](https://www.crowdstrike.com/wp-content/uploads/2024/08/Channel-File-291-Incident-Root-Cause-Analysis-08.06.2024.pdf)
+describes code in the Windows kernel that expected 20 values, got 21 in a new
+data file, and read past the end of an array. The verifier refuses a program that
+could do that.
+
+But eBPF programs depend on kernel code that can have mistakes. Red Hat has
+[a note](https://access.redhat.com/solutions/7068083) about RHEL 9.4 kernels that
+crashed when the same company's Linux product loaded its eBPF program. And a
+correct program can still make a wrong decision, such as refusing every new
+connection.
 </QA>
 
-<SectionHeading n="13" id="resources">Go deeper</SectionHeading>
+<SectionHeading n="14" id="resources">Go deeper</SectionHeading>
 
 <Quiz>
-  <Q q="Your loop with a bound of 4 billion loads without complaint. What happened?">
-    Probably the compiler removed the loop, for example by computing a closed
-    form. Disassemble the .o with llvm-objdump before trusting that the
-    verifier saw it.
+  <Q q="In the verifier's notes, what does R0=scalar() mean?">
+    `r0` holds a plain number, and the verifier knows no limits for it. The
+    program can't use it as a position in memory before it has tested it.
   </Q>
-  <Q q="What does R1_w=pkt(r=0) mean in a verifier log?">
-    r1 is a pointer into packet data, and zero bytes past it are known to be
-    before data_end. Any load through it will be rejected.
+  <Q q="strace said that every read took about 15 microseconds. Why was that wrong?">
+    It stops the program twice for each call and takes the time in another
+    process. Most of what it measured was its own delay. It also stopped the shop
+    at `openat` and `close`, so a whole request took about 110 microseconds.
   </Q>
-  <Q q="Which setting stops non-root users loading BPF programs?">
-    kernel.unprivileged_bpf_disabled, 1 or 2. It's 2 by default from 5.16.
+  <Q q="bpftrace crashes while its programs are attached. What happens to them?">
+    Its file descriptors are closed, nothing refers to the programs any more, and
+    the kernel removes them. Only a pinned program would stay.
+  </Q>
+  <Q q="The verifier refuses hist[slot]++, but that line is correct. What do you look for?">
+    A missing test before it. The verifier has no upper limit for `slot`, so add
+    an `if` that limits it to the size of the array.
   </Q>
 </Quiz>
 
 <CardGrid>
-  <WildCard name="kernel/bpf/verifier.c at v6.10">
-    [The source](https://github.com/torvalds/linux/blob/v6.10/kernel/bpf/verifier.c).
-    Start at `do_check` and `is_state_visited`; the block comments at the top
-    of the file are the best design doc there is.
+  <WildCard name="eBPF verifier, in the kernel documentation">
+    [How it follows paths](https://docs.kernel.org/bpf/verifier.html), what it
+    tracks, and how it skips paths it has seen, with many short refused programs.
+  </WildCard>
+  <WildCard name="BPF ring buffer, in the kernel documentation">
+    [Why it was added and how it works](https://docs.kernel.org/bpf/ringbuf.html).
   </WildCard>
   <WildCard name="LWN: Bounded loops in BPF for the 5.3 kernel">
-    [How loops were allowed](https://lwn.net/Articles/794934/), and why
-    pruning points moved. Pair with
-    [Taking BPF programs beyond one-million instructions](https://lwn.net/Articles/1017116/)
-    from 2025.
+    [How loops were allowed](https://lwn.net/Articles/794934/). A later article
+    looks at programs that need [more than a million
+    steps](https://lwn.net/Articles/1017116/).
   </WildCard>
-  <WildCard name="Høiland-Jørgensen et al., The eXpress Data Path (CoNEXT 2018)">
-    [The XDP paper](https://dl.acm.org/doi/10.1145/3281411.3281443). Where 24 Mpps
-    and about 42 ns per packet come from, and an honest comparison with DPDK.
-  </WildCard>
-  <WildCard name="Andrii Nakryiko: BPF CO-RE reference guide">
-    [How relocations and BTF fit together](https://nakryiko.com/posts/bpf-portability-and-co-re/),
-    from the libbpf maintainer.
-  </WildCard>
-  <WildCard name="RFC 9669: BPF Instruction Set Architecture">
-    [The instruction set as a standard](https://www.rfc-editor.org/rfc/rfc9669.html):
-    opcodes, registers and the conformance groups.
+  <WildCard name="Andrii Nakryiko: BPF portability and CO-RE">
+    [The problem of moving fields](https://nakryiko.com/posts/bpf-portability-and-co-re/)
+    and its solution, by one of the authors of libbpf.
   </WildCard>
   <WildCard name="Brendan Gregg: BPF Performance Tools">
-    [The book](https://www.brendangregg.com/bpf-performance-tools-book.html),
-    and the overhead methodology section 7 compares against.
+    [The book](https://www.brendangregg.com/bpf-performance-tools-book.html) on
+    asking questions like ours, with many ready-made tools.
+  </WildCard>
+  <WildCard name="The eXpress Data Path (CoNEXT 2018)">
+    [The paper on XDP](https://dl.acm.org/doi/10.1145/3281411.3281443), with
+    measurements against the normal path.
+  </WildCard>
+  <WildCard name="RFC 9669: BPF Instruction Set Architecture">
+    [Every instruction](https://www.rfc-editor.org/rfc/rfc9669.html), as an
+    official standard since 2024.
+  </WildCard>
+  <WildCard name="The BSD Packet Filter (USENIX 1993)">
+    [The paper](https://www.tcpdump.org/papers/bpf-usenix93.pdf) by Steven McCanne
+    and Van Jacobson that the B, P and F come from.
   </WildCard>
 </CardGrid>
 
-<SectionHeading n="14" id="related">Related chapters</SectionHeading>
+<SectionHeading n="15" id="related">Related chapters</SectionHeading>
 
 <CardGrid>
-  <WildCard name="07 — Syscalls and the kernel boundary">
-    [The ~350 ns crossing](/topics/07-syscalls-kernel-boundary), and why the
-    benchmark here calls `syscall(SYS_getppid)` directly instead of trusting libc.
+  <WildCard name="Syscalls, Interrupts & the Kernel Boundary">
+    What happens at the beginning and end of a system call, where our hooks are.
+    [Chapter 07](/topics/07-syscalls-kernel-boundary).
   </WildCard>
-  <WildCard name="10 — Linux networking">
-    [The path a packet takes](/topics/10-linux-networking) after XDP says
-    `XDP_PASS`: skb allocation, tc, netfilter, sockets.
+  <WildCard name="Filesystems & the Page Cache">
+    The page cache, which decides whether a read has to wait for the disk.
+    [Chapter 08](/topics/08-filesystems).
   </WildCard>
-  <WildCard name="11 — Containers">
-    [cgroups](/topics/11-containers): where systemd's `sd_fw_*` programs and
-    Cilium's `connect()` hook attach.
+  <WildCard name="The Linux Networking Stack">
+    The way of a packet, with the places where XDP and tc programs run.
+    [Chapter 10](/topics/10-linux-networking).
   </WildCard>
-  <WildCard name="13 — Locks">
-    [Cache-line bouncing](/topics/13-locks), the whole argument for a per-CPU
-    counter.
+  <WildCard name="Containers from Scratch">
+    Cgroups, namespaces and capabilities, which sections 7 and 8 use.
+    [Chapter 11](/topics/11-containers).
+  </WildCard>
+  <WildCard name="Locking Primitives, End to End">
+    Why two cores that add to one counter can lose a count.
+    [Chapter 13](/topics/13-locks).
+  </WildCard>
+  <WildCard name="Performance Engineering">
+    Finding out where time goes, with tools that are built on eBPF.
+    [Chapter 41](/topics/41-performance-engineering).
   </WildCard>
 </CardGrid>
