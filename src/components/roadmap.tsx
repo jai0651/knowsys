@@ -7,7 +7,7 @@ import { useDone } from "@/lib/progress";
 import { cn } from "@/lib/utils";
 import type { Route, Stage } from "@/lib/roadmaps";
 
-export type Titles = Record<string, { title: string; num: string }>;
+export type Titles = Record<string, { title: string; num: string; href: string }>;
 
 /* `code`, **bold** and [text](href), which is all the roadmap prose uses. */
 function Inline({ text }: { text: string }) {
@@ -18,6 +18,7 @@ function Inline({ text }: { text: string }) {
         if (p.startsWith("`")) return <code key={i}>{p.slice(1, -1)}</code>;
         if (p.startsWith("**")) return <strong key={i}>{p.slice(2, -2)}</strong>;
         const m = p.match(/^\[([^\]]+)\]\(([^)]+)\)$/);
+        if (m && m[2].endsWith(".zip")) return <a key={i} href={m[2]}>{m[1]}</a>;
         if (m) return <Link key={i} href={m[2]}>{m[1]}</Link>;
         return <Fragment key={i}>{p}</Fragment>;
       })}
@@ -235,7 +236,7 @@ function StageView({
           const isDone = done.includes(x.slug);
           return (
             <div key={x.slug} className="rounded-xl border border-line bg-surface px-3.5 py-2.5">
-              <Link href={`/topics/${x.slug}`} className="flex items-center gap-2.5 text-[14.5px] font-semibold text-ink hover:text-accent">
+              <Link href={t?.href ?? `/topics/${x.slug}`} className="flex items-center gap-2.5 text-[14.5px] font-semibold text-ink hover:text-accent">
                 <span className={cn("grid size-6 shrink-0 place-items-center rounded-full font-mono text-[10.5px] font-bold", isDone ? "bg-ok text-white" : "border border-line-2 text-muted")}>
                   {isDone ? <Check className="size-3" strokeWidth={3} /> : t?.num}
                 </span>

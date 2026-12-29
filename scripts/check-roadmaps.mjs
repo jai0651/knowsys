@@ -16,6 +16,9 @@ const chapters = new Map(
     }),
 );
 
+// Chips chapters are only ever linked whole.
+for (const f of readdirSync("content/chips").filter((f) => f.endsWith(".mdx"))) chapters.set(f.replace(/\.mdx$/, ""), new Set());
+
 const errors = [];
 const checkAnchor = (slug, id, where) => {
   const ids = chapters.get(slug);

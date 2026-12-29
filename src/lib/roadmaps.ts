@@ -851,6 +851,146 @@ export const ROUTES: Route[] = [
     ],
     total: "**Total: about 4 weeks**, assuming the building blocks are revision. If stage 2 takes longer than a week, you want roadmaps C and D first.",
   },
+  {
+    id: "chip",
+    letter: "G",
+    colour: "chips",
+    title: "Build a chip that reads digits, starting from two bits",
+    from: "You write code, and you've never built anything out of logic gates.",
+    pitch: "Every stage ends with something you made. The last one is your own design that looks at a picture of a digit and says which one it is.",
+    length: "~6 weeks of evenings",
+    lede: "Six stages: an adder, a multiply unit, a processor, a speed test, a tiny GPU and then your own accelerator. Read the chapters in this order, because each one uses the part before it. It all runs in a simulator on your laptop, so there's no hardware to buy.",
+    stages: [
+      {
+        node: "An adder",
+        title: "Make two bits add, then four",
+        time: "one week",
+        goal: "You'll have a 4-bit adder built from gates, and you'll know why wider adders are slower.",
+        read: [
+          { slug: "what-a-chip-does" },
+          { slug: "numbers-in-bits" },
+          { slug: "transistors-and-gates" },
+          { slug: "building-an-adder" },
+        ],
+        body: [
+          "You start with the job the whole route is about: scoring a small picture of a digit, which is thousands of multiply-and-add steps. Then you go all the way down to the switches that do one of those additions.",
+          "Before you begin, [download the labs](/chips/chips-labs.zip). Each chapter tells you which folder to open and what to type.",
+        ],
+        checkpoint: [
+          "Your adder passes its test in the chapter 4 lab.",
+          "Explain to someone, without notes, why the last bit of a long addition has to wait for all the others.",
+        ],
+      },
+      {
+        node: "A multiplier",
+        title: "Add a clock, and build the multiply-and-add unit",
+        time: "one week",
+        goal: "You'll have a unit that multiplies, adds to a running total and reads its numbers from memory.",
+        read: [
+          { slug: "clocks-and-flip-flops" },
+          { slug: "verilog" },
+          { slug: "state-machines" },
+          { slug: "multipliers-and-memory" },
+        ],
+        body: [
+          "An adder on its own forgets its answer as soon as the inputs change. This stage gives your circuit a memory and a beat to work to, and a way to decide what to do on each beat.",
+        ],
+        checkpoint: [
+          "Your multiply-and-add unit passes its test in the chapter 8 lab.",
+          "Say what happens on each clock tick between asking the memory for a number and adding it to the total.",
+        ],
+      },
+      {
+        node: "A processor",
+        title: "Build a CPU that runs real instructions",
+        time: "one week",
+        goal: "You'll have a small RISC-V processor, and you'll know what a pipeline buys and what it breaks.",
+        read: [
+          { slug: "riscv-instructions" },
+          { slug: "one-cycle-cpu" },
+          { slug: "pipelining" },
+          { slug: "hazards-and-branches" },
+          { slug: "01-cpu-architecture", parts: [
+            { id: "pipeline", label: "§02 The pipeline" },
+            { id: "branch-prediction", label: "§03 Branch prediction" },
+          ] },
+        ],
+        body: [
+          "So far your circuit does one fixed job. Now it reads a list of instructions and does whatever they say.",
+          "Finish with the two sections from the CPU chapter. They show the same pipeline and the same guessing inside the processor in your laptop.",
+        ],
+        checkpoint: [
+          "Your CPU passes its test in the chapter 10 lab.",
+          "Explain what goes wrong when an instruction needs the result of the one just before it, and one way to fix it.",
+        ],
+      },
+      {
+        node: "A speed limit",
+        title: "Find out what's really slowing you down",
+        time: "one week",
+        goal: "You'll be able to say whether a loop is waiting for arithmetic or for memory.",
+        read: [
+          { slug: "caches" },
+          { slug: "02-memory-hierarchy", parts: [
+            { id: "time-a-load", label: "§01 Timing the loop" },
+            { id: "lines", label: "§03 Cache lines" },
+            { id: "curve", label: "§05 The whole curve" },
+          ] },
+          { slug: "dram-and-energy" },
+          { slug: "roofline" },
+          { slug: "vector-instructions" },
+        ],
+        body: [
+          "A faster multiplier doesn't help if it spends its time waiting for numbers to arrive. This is the stage that changes how you look at every chip after it.",
+        ],
+        checkpoint: [
+          "Measure your own laptop's two limits, arithmetic and memory, with the chapter 15 lab.",
+          "Pick a loop, guess whether arithmetic or memory limits it, then check the guess against the table the lab printed.",
+        ],
+      },
+      {
+        node: "A tiny GPU",
+        title: "Do many multiplications at once",
+        time: "one week",
+        goal: "You'll have run a small GPU and built a grid of multipliers that passes numbers along.",
+        read: [
+          { slug: "how-a-gpu-thinks" },
+          { slug: "tiny-gpu" },
+          { slug: "45-gpu-architecture" },
+          { slug: "systolic-arrays" },
+          { slug: "tpus-and-accelerators" },
+        ],
+        body: [
+          "There are two ways here to get more multiplications out of each tick: many simple threads, as in a GPU, or a grid that hands each number to its neighbour, as in a TPU. You try both.",
+        ],
+        checkpoint: [
+          "Your grid passes its test in the chapter 19 lab.",
+          "Say what a GPU does while one group of threads is waiting for memory.",
+        ],
+      },
+      {
+        node: "Your chip",
+        title: "Design the accelerator that reads the digits",
+        time: "one week",
+        goal: "You'll have your own accelerator that names the digit in a picture, and you'll have turned a design into gates.",
+        read: [
+          { slug: "what-a-model-asks" },
+          { slug: "quantization-and-sparsity" },
+          { slug: "your-accelerator" },
+          { slug: "verilog-to-silicon" },
+        ],
+        body: [
+          "This is where the pieces meet. You count what the model needs, shrink its numbers, run ten multiply units side by side and check every score against Python.",
+          "The last chapter turns a design into gates and shows the steps a factory would need next. You stop before manufacturing anything.",
+        ],
+        checkpoint: [
+          "Your accelerator's scores match Python's on all 20 test pictures in the chapter 23 lab.",
+          "Find the slowest path through a circuit with the chapter 24 lab, and say what you'd change to speed it up.",
+        ],
+      },
+    ],
+    total: "**Total: about 6 weeks of evenings.** All 24 Chips chapters, plus parts of three KnowSys chapters on CPUs, memory and GPUs.",
+  },
 ];
 
 /* Chapters no roadmap sends you to, and when they're worth reading. */

@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import matter from "gray-matter";
-import { allPages, groups } from "./manifest";
+import { allPages, groups, isChip } from "./manifest";
 import { allPosts } from "./posts";
 import { allProjects } from "./projects";
 
@@ -46,12 +46,12 @@ export function buildIndex(): Hit[] {
   for (const p of allPages) {
     const g = groups.find((x) => x.slug === p.groupSlug)!;
     let body = "";
-    const file = path.join(dir, `${p.slug}.mdx`);
+    const file = path.join(dir, isChip(p) ? `../chips/${p.slug}.mdx` : `${p.slug}.mdx`);
     if (fs.existsSync(file)) body = matter(fs.readFileSync(file, "utf8")).content;
 
     out.push({
       s: p.slug, t: p.title, g: g.name, k: "page", n: p.num,
-      status: p.status,
+      status: p.status, ...(isChip(p) && { u: p.href }),
       x: `${p.title} ${p.short} ${p.hook} ${strip(body).slice(0, 400)}`.toLowerCase(),
     });
 

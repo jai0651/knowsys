@@ -10,11 +10,11 @@ import { pageMeta } from "@/lib/site";
 export const metadata: Metadata = pageMeta(
   "/roadmaps",
   "Learning roadmaps",
-  "Six ordered routes through KnowSys: the machine and the OS, concurrency, databases, distributed systems, running things in production, and a one-month system design interview plan. Each stage has a reading list down to the section, a checkpoint you can perform, a time estimate and what to skip.",
+  "Seven ordered routes through KnowSys: building your own chip, the machine and the OS, concurrency, databases, distributed systems, running things in production, and a one-month system design interview plan. Each stage has a reading list down to the section, a checkpoint you can perform, a time estimate and what to skip.",
 );
 
 export default function RoadmapsPage() {
-  const titles: Titles = Object.fromEntries(topics.map((p) => [p.slug, { title: p.title, num: p.num }]));
+  const titles: Titles = Object.fromEntries(topics.map((p) => [p.slug, { title: p.title, num: p.num, href: p.href }]));
   return (
     <>
       <TopNav />
@@ -30,6 +30,20 @@ export default function RoadmapsPage() {
               {topics.length} chapters is a library, not a course. These are {ROUTES.length} routes through it, in order, each with
               a time cost, a checkpoint you have to pass, and a list of what to leave unread for now.
             </p>
+            <a
+              href="#chip"
+              className="group mb-6 block rounded-2xl border border-chips/40 bg-gradient-to-br from-chips/15 to-transparent p-6 shadow-[var(--shadow)] transition hover:-translate-y-0.5 hover:border-chips"
+            >
+              <div className="mb-1 text-[12px] font-semibold uppercase tracking-[0.08em] text-chips">Build path</div>
+              <div className="mb-2 text-[24px] font-bold leading-tight tracking-[-0.015em] text-ink sm:text-[28px]">
+                Read these in order and build a chip that reads digits
+              </div>
+              <div className="mb-3 text-[15px] leading-relaxed text-muted">
+                An adder → a multiplier → a processor → a speed test → a tiny GPU → your own chip.
+              </div>
+              <div className="text-[14px] font-semibold text-chips">Start building →</div>
+            </a>
+
             <div className="mb-10 max-w-2xl rounded-xl border border-accent/25 bg-accent/[0.05] px-5 py-4 text-[14.5px] leading-relaxed text-ink">
               A <b>suggested order, not a prerequisite chain</b>. Nothing is locked, so go straight to the page that helps with
               today&rsquo;s problem and backfill later. The skip lists matter more than they look: people mostly stall by trying

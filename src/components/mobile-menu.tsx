@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { Fragment, useEffect, useState } from "react";
 import { createPortal } from "react-dom";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
@@ -55,9 +55,12 @@ export function MobileMenu({ groups }: { groups: Pick<Group, "slug" | "name" | "
             {groups.map((g) => (
               <div key={g.slug} className="mb-5">
                 <div className="mb-1.5 text-[12px] font-semibold uppercase tracking-[0.06em] text-muted">{g.name}</div>
-                {g.pages.map((p) => (
+                {g.pages.map((p, i) => (
+                  <Fragment key={p.slug}>
+                  {p.season && p.season !== g.pages[i - 1]?.season && (
+                    <div className="pb-0.5 pt-2.5 text-[12.5px] font-semibold text-faint">{p.season}</div>
+                  )}
                   <Link
-                    key={p.slug}
                     href={p.href}
                     data-mobile-current={p.href === path ? "true" : undefined}
                     className={cn(
@@ -68,6 +71,7 @@ export function MobileMenu({ groups }: { groups: Pick<Group, "slug" | "name" | "
                     <span className="tnum mr-2 text-[12px] text-faint">{p.num}</span>
                     {p.short}
                   </Link>
+                  </Fragment>
                 ))}
               </div>
             ))}

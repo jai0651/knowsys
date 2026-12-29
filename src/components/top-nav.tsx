@@ -9,6 +9,7 @@ import { groups, livePages } from "@/lib/manifest";
 
 const LINKS = [
   { href: "/sections", label: "Chapters" },
+  { href: "/chips", label: "Chips" },
   { href: "/roadmaps", label: "Roadmaps" },
   { href: "/projects", label: "Projects" },
   { href: "/labs", label: "Labs" },
