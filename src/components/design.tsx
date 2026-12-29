@@ -186,6 +186,7 @@ const KINDS = {
   storage:     { label: "Storage",       icon: Boxes,    tone: "text-os bg-os/10 border-os/30" },
   math:        { label: "Math",          icon: Sigma,    tone: "text-accent bg-accent/10 border-accent/30" },
   gpu:         { label: "GPU",           icon: Cpu,      tone: "text-machine bg-machine/10 border-machine/30" },
+  detail:      { label: "Detail",        icon: Lightbulb, tone: "text-accent bg-accent/10 border-accent/30" },
   browser:     { label: "Browser",       icon: Globe,    tone: "text-cloud bg-cloud/10 border-cloud/30" },
 } as const;
 

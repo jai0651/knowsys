@@ -19,6 +19,7 @@ import { PacketLab } from "./labs/packet-lab";
 import { Milestone } from "./milestone";
 import { Sub, Approach, Estimate, Figure, Quiz, Q, Compare } from "./scaffold";
 import { MemoryLayout, Flow, Sequence, Tree, Cells, Plot } from "./diagrams";
+import { Hover, Timeline } from "./explain";
 import { Panel } from "./terminal-frame";
 import { CodeBlock } from "./code-block";
 
@@ -72,6 +73,8 @@ export const mdxComponents: MDXComponents = {
   Tree,
   Cells,
   Plot,
+  Hover,
+  Timeline,
   h2: (props) => (
     <h2
       {...props}
