@@ -183,10 +183,10 @@ export const ROUTES: Route[] = [
           "Everything in the earlier stages comes together here: processes (stage 2), memory limits (stage 3), filesystems and network interfaces (stage 4). A container isn't a small VM. It's an ordinary process the kernel lies to in three specific ways, and once you've built one yourself, \"the container got OOM-killed\" stops being mysterious.",
         ],
         checkpoint: [
-          "Follow [chapter 11 §05](/topics/11-containers#assemble) and run a shell in its own PID, mount and network namespaces with a memory limit. Inside it, run `ps` and explain why you see so few processes.",
+          "Follow [chapter 11 §08](/topics/11-containers#assemble) and run a shell in its own PID, mount and network namespaces with a memory limit. Inside it, run `ps` and explain why you see so few processes.",
           "Then set the memory limit to 50 MB, allocate 100 MB, and explain who killed the process and how you'd find that out from outside.",
         ],
-        skip: "§07 on user namespaces on a first pass. Chapter 12 (systemd) is a good follow-up but not part of this route.",
+        skip: "§7.2 (user namespaces) and §7.3 (fewer system calls) on a first pass. You need the small program from §7.1 for the container in §08. Chapter 12 (systemd) is a good follow-up but not part of this route.",
         extra: [{ href: "/projects/container-runtime", label: "Project: Docker, from scratch" }],
       },
     ],
