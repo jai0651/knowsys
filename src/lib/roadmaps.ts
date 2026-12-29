@@ -110,12 +110,12 @@ export const ROUTES: Route[] = [
         goal: "Read a process's memory numbers and say which ones are real, and why freeing memory didn't shrink it.",
         read: [
           { slug: "04-virtual-memory", parts: [
-            { id: "ask-for-4gb", label: "§01 Asking for 4 GB" },
-            { id: "why-virtual-memory", label: "§02 Why translate" },
-            { id: "page-tables", label: "§03 Page tables" },
-            { id: "tlb", label: "§04 The TLB" },
-            { id: "first-touch", label: "§05 First touch" },
-            { id: "fork-cow", label: "§06 fork and copy-on-write" },
+            { id: "why-virtual-memory", label: "§01 Programs use memory directly" },
+            { id: "page-tables", label: "§04 Page tables" },
+            { id: "tlb", label: "§05 The TLB" },
+            { id: "ask-for-4gb", label: "§06 Give out memory when it is used" },
+            { id: "first-touch", label: "§07 The first write" },
+            { id: "fork-cow", label: "§08 fork and copy-on-write" },
           ] },
           { slug: "05-allocators", parts: [
             { id: "why-an-allocator", label: "§02 Why an allocator" },
@@ -132,7 +132,7 @@ export const ROUTES: Route[] = [
           "Allocate 4 GB in a small program without touching it, and watch RSS in `top`. Then touch every page and watch again. Explain the difference in one sentence.",
           "A Python service frees a big list but its RSS stays at 3 GB. Give two explanations from [chapter 5 §05](/topics/05-allocators#rss) and say how you'd tell which one it is.",
         ],
-        skip: "Chapter 4 §07–§09 (huge pages, TLB pressure) unless you run databases or JVMs with big heaps. Chapter 5 §03, the build-your-own-allocator walk, is fun but optional.",
+        skip: "Chapter 4 §10 (huge pages and Redis) unless you run databases or JVMs with big heaps. Chapter 5 §03, the build-your-own-allocator walk, is fun but optional.",
       },
       {
         node: "Disk & network",
