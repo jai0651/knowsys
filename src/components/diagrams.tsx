@@ -545,7 +545,9 @@ export function Cells({
   const cols = Math.max(...rows.map((r) => r.cells.length));
   const W = LABEL_W + cols * CW;
   const TOP = 22;
-  const H = TOP + rows.length * (CH + ROW_GAP) - ROW_GAP + (caption ? 26 : 10);
+  // the last row's cursor label sits below its cells and needs room too
+  const FOOT = rows[rows.length - 1].cursor !== undefined ? 30 : 0;
+  const H = TOP + rows.length * (CH + ROW_GAP) - ROW_GAP + FOOT + (caption ? 26 : 10);
 
   return (
     <Svg vw={W} vh={H}>
