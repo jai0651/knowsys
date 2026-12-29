@@ -1,7 +1,7 @@
 import type { Metadata } from "next";
 import { TopNav } from "@/components/top-nav";
 import { Sidebar } from "@/components/sidebar";
-import { PageCard } from "@/components/page-card";
+import { CardGrid } from "@/components/card-grid";
 import { groups, topics, labs } from "@/lib/manifest";
 import { cn } from "@/lib/utils";
 import { pageMeta } from "@/lib/site";
@@ -9,12 +9,12 @@ import { pageMeta } from "@/lib/site";
 export const metadata: Metadata = pageMeta(
   "/sections",
   "Browse every chapter",
-  "Every KnowSys chapter and lab, grouped by subject: the machine, the OS, concurrency, databases, distributed systems, the cloud and system design case studies.",
+  "Every KnowSys chapter and lab, grouped by subject: the machine, chips, the OS, concurrency, databases, distributed systems, the cloud and system design case studies.",
 );
 
 const DOT: Record<string, string> = {
   machine: "bg-machine", os: "bg-os", conc: "bg-conc", data: "bg-data",
-  dist: "bg-dist", cloud: "bg-cloud", ops: "bg-ops", cases: "bg-cases", lab: "bg-lab",
+  dist: "bg-dist", cloud: "bg-cloud", ops: "bg-ops", cases: "bg-cases", chips: "bg-chips", aws: "bg-aws", lab: "bg-lab",
 };
 
 export default function SectionsPage() {
@@ -42,11 +42,7 @@ export default function SectionsPage() {
                 </h2>
                 <span className="tnum text-[12px] text-faint">{g.pages.filter((p) => p.status === "live").length}/{g.pages.length}</span>
               </div>
-              <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
-                {g.pages.map((p) => (
-                  <PageCard key={p.slug} page={p} colour={g.colour} />
-                ))}
-              </div>
+              <CardGrid pages={g.pages} colour={g.colour} />
             </section>
           ))}
         </main>

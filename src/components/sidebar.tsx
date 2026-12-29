@@ -1,5 +1,6 @@
 "use client";
 
+import { Fragment } from "react";
 import Link from "next/link";
 import { Check } from "lucide-react";
 import { groups } from "@/lib/manifest";
@@ -24,13 +25,16 @@ export function Sidebar({ currentSlug }: { currentSlug?: string }) {
                 <span>{g.name}</span>
                 <span className="tnum font-medium normal-case tracking-normal">{complete}/{g.pages.length}</span>
               </summary>
-              {g.pages.map((p) => {
+              {g.pages.map((p, i) => {
                 const active = p.slug === currentSlug;
                 const isDone = done.includes(p.slug);
                 const stub = p.status === "stub";
                 return (
+                  <Fragment key={p.slug}>
+                  {p.season && p.season !== g.pages[i - 1]?.season && (
+                    <div className="px-2.5 pb-1 pt-3 text-[12px] font-semibold text-faint">{p.season}</div>
+                  )}
                   <Link
-                    key={p.slug}
                     href={p.href}
                     aria-current={active ? "page" : undefined}
                     className={cn(
@@ -51,6 +55,7 @@ export function Sidebar({ currentSlug }: { currentSlug?: string }) {
                     <span className="min-w-0 flex-1">{p.short}</span>
                     {stub && <span className="text-[10.5px] text-faint">soon</span>}
                   </Link>
+                  </Fragment>
                 );
               })}
             </details>

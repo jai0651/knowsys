@@ -39,6 +39,8 @@ function registered() {
 function walk(dir) {
   return readdirSync(dir).flatMap((f) => {
     const p = join(dir, f);
+    // The chip course has its own components and checker (check-chips.mjs).
+    if (p === join(CONTENT, "chips")) return [];
     return statSync(p).isDirectory() ? walk(p) : p.endsWith(".mdx") ? [p] : [];
   });
 }

@@ -5,11 +5,11 @@ import { BrandLogo, hasBrandLogo } from "./brand-logo";
 
 const TEXT: Record<string, string> = {
   machine: "text-machine", os: "text-os", conc: "text-conc", data: "text-data",
-  dist: "text-dist", cloud: "text-cloud", ops: "text-ops", cases: "text-cases", lab: "text-lab",
+  dist: "text-dist", cloud: "text-cloud", ops: "text-ops", cases: "text-cases", chips: "text-chips", aws: "text-aws", lab: "text-lab",
 };
 const FROM: Record<string, string> = {
   machine: "from-machine", os: "from-os", conc: "from-conc", data: "from-data",
-  dist: "from-dist", cloud: "from-cloud", ops: "from-ops", cases: "from-cases", lab: "from-lab",
+  dist: "from-dist", cloud: "from-cloud", ops: "from-ops", cases: "from-cases", chips: "from-chips", aws: "from-aws", lab: "from-lab",
 };
 
 export function PageCard({ page, colour }: { page: Page; colour: string }) {

@@ -30,6 +30,8 @@ export default function sitemap(): MetadataRoute.Sitemap {
     { url: u("/blog"), ...newest(posts), changeFrequency: "weekly", priority: 0.7 },
     { url: u("/labs"), changeFrequency: "monthly", priority: 0.7 },
     ...chapters,
+    { url: u("/chips"), changeFrequency: "monthly", priority: 0.8 },
+    { url: u("/aws-cloud"), changeFrequency: "monthly", priority: 0.8 },
     ...allProjects().map((p) => ({ url: u(`/projects/${p.slug}`), changeFrequency: "monthly" as const, priority: 0.8 })),
     ...posts,
     ...labs.filter((l) => l.status === "live").map((l) => ({ url: u(l.href), changeFrequency: "monthly" as const, priority: 0.7 })),

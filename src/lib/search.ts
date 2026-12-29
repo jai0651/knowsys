@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import matter from "gray-matter";
-import { allPages, groups } from "./manifest";
+import { allPages, groups, isAws, isChip, ownRoute } from "./manifest";
 import { allPosts } from "./posts";
 import { allProjects } from "./projects";
 
@@ -46,14 +46,24 @@ export function buildIndex(): Hit[] {
   for (const p of allPages) {
     const g = groups.find((x) => x.slug === p.groupSlug)!;
     let body = "";
-    const file = path.join(dir, `${p.slug}.mdx`);
+    const file = path.join(dir, isChip(p) ? `../chips/${p.slug}.mdx` : `${p.slug}.mdx`);
     if (fs.existsSync(file)) body = matter(fs.readFileSync(file, "utf8")).content;
 
     out.push({
       s: p.slug, t: p.title, g: g.name, k: "page", n: p.num,
-      status: p.status,
+      status: p.status, ...(ownRoute(p) && { u: p.href }),
       x: `${p.title} ${p.short} ${p.hook} ${strip(body).slice(0, 400)}`.toLowerCase(),
     });
+
+    if (isAws(p)) {
+      const meta = JSON.parse(fs.readFileSync(path.join(process.cwd(), `content/aws/${p.slug}.json`), "utf8"));
+      for (const c of meta.chapters) {
+        out.push({
+          s: p.slug, t: p.title, g: g.name, k: "section", n: p.num, status: p.status, u: p.href,
+          h: c.title, a: c.id, x: `${c.title} ${c.intro} ${c.learn} ${c.takeaway}`.toLowerCase(),
+        });
+      }
+    }
 
     if (!body) continue;
     const re =
@@ -66,7 +76,7 @@ export function buildIndex(): Hit[] {
       const to = i + 1 < marks.length ? marks[i + 1].index! : body.length;
       out.push({
         s: p.slug, t: p.title, g: g.name, k: "section", n: p.num,
-        status: p.status, h: heading, a: anchor,
+        status: p.status, h: heading, a: anchor, ...(ownRoute(p) && { u: p.href }),
         x: `${heading} ${strip(body.slice(from, to)).slice(0, 700)}`.toLowerCase(),
       });
     });

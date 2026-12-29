@@ -18,6 +18,8 @@ export interface Page {
   groupSlug: string;
   /** Which section spine this chapter uses. Absent on labs. */
   archetype?: Archetype;
+  /** Sub-heading inside a group. Only the Chips chapters use it. */
+  season?: string;
 }
 
 export interface Group {
@@ -31,6 +33,8 @@ export interface Group {
  *  conditional repeated in six components. Keys match `--color-*` in globals.css. */
 const GROUP_COLOUR: Record<string, string> = {
   "the-machine": "machine",
+  chips: "chips",
+  "aws-cloud": "aws",
   "the-operating-system": "os",
   concurrency: "conc",
   "data-storage-engines": "data",
@@ -50,6 +54,12 @@ export const groups: Group[] = (manifest.groups as unknown as Group[]).map((g) =
 
 export const allPages: Page[] = groups.flatMap((g) => g.pages);
 export const topics: Page[] = allPages.filter((p) => p.kind === "topic");
+/** Chips chapters have their own route, format and reading order (/chips). */
+export const isChip = (p: Page) => p.groupSlug === "chips";
+export const isAws = (p: Page) => p.groupSlug === "aws-cloud";
+/** Parts whose pages live at their own address, not /topics. */
+export const ownRoute = (p: Page) => isChip(p) || isAws(p);
+export const sysTopics: Page[] = topics.filter((p) => !ownRoute(p));
 export const labs: Page[] = allPages.filter((p) => p.kind === "lab");
 export const livePages: Page[] = allPages.filter((p) => p.status === "live");
 
@@ -68,7 +78,8 @@ export function colourOf(page: Page): string {
 /** Previous and next in reading order, across group boundaries. Labs are
  *  excluded so a chapter's "next" is always another chapter. */
 export function neighbours(slug: string): { prev?: Page; next?: Page } {
-  const list = topics;
+  const self = pageBySlug(slug);
+  const list = topics.filter((p) => self && (ownRoute(self) ? p.groupSlug === self.groupSlug : !ownRoute(p)));
   const i = list.findIndex((p) => p.slug === slug);
   if (i === -1) return {};
   return { prev: list[i - 1], next: list[i + 1] };
@@ -77,5 +88,5 @@ export function neighbours(slug: string): { prev?: Page; next?: Page } {
 /** How many chapters use a given shape. Read from the manifest so the homepage
  *  cannot claim a count the content does not have. */
 export function countOf(a: string): number {
-  return topics.filter((p) => (p.archetype ?? "mechanism") === a).length;
+  return sysTopics.filter((p) => (p.archetype ?? "mechanism") === a).length;
 }

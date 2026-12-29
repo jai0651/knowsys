@@ -1,5 +1,5 @@
 import { ogImage, OG_SIZE } from "@/lib/og";
-import { pageBySlug, topics } from "@/lib/manifest";
+import { pageBySlug, sysTopics } from "@/lib/manifest";
 import { readDoc } from "@/lib/mdx";
 
 export const size = OG_SIZE;
@@ -7,7 +7,7 @@ export const contentType = "image/png";
 export const alt = "KnowSys chapter";
 
 export function generateStaticParams() {
-  return topics.map((p) => ({ slug: p.slug }));
+  return sysTopics.map((p) => ({ slug: p.slug }));
 }
 
 export default async function Image({ params }: { params: Promise<{ slug: string }> }) {
