@@ -38,5 +38,21 @@ skill, this file wins.
 - Say which kernel version a rule belongs to when it changed. Look it up in kernel source, kernel docs or
   man pages; a rule that was true before may not be now.
 - Never invent output. If a command can't run here, show the command and say in prose what to look for.
-- Say when numbers come from a Mac. Rework all arithmetic, including inside diagrams.
+- Say once, early, which machine the measurements come from (a Linux virtual machine on an Arm Mac), and say when
+  a number belongs to our example design or to another processor instead. Rework all arithmetic, including
+  inside diagrams.
+- When a measurement doesn't match the explanation before it, give the reason in one sentence or say we don't
+  know it. Test one cause at a time: cache conflicts, address translation, atomic operations and compiler
+  optimisations have each changed a result here.
+- If our estimate doesn't reach the number in a case study, say so. Keep our explanation and the author's apart.
+- Never use "he" or "she" for a real person unless a source states it. Use the name.
 - Advice must follow from the example: work it through with the numbers.
+
+## Problems that reviews found often
+- Words used a section too early: core, thread, page, cycle, signal, mapped file.
+- A new section that lists Linux features the example doesn't need. Move them to closed boxes.
+- A problem raised (lost log lines, a slow loop) without a decision for the example.
+- A command that measures two things at once, so the advice after it can't be followed.
+- Code lines over about 72 characters, which are cut off on the page. Put comments on their own line, and give
+  every block a language (`text` for output).
+- The same measurement quoted with two values.
