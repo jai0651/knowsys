@@ -1,668 +1,991 @@
 ---
 title: Allocators & Memory Management
-dek: "The Redis documentation warns that you can delete 2 GB of keys and the process may still hold 5 GB. Follow one small `malloc(40)` from your code down to the kernel and back, and you'll see how an allocator carves memory into pieces, why `free` doesn't give memory back, and why a service's memory can climb for hours without a leak."
-readingTime: "~35 min"
+dek: "A small chat server stores messages, members and pictures, and asks for memory each time. We'll design the code behind malloc and free, starting with the simplest version and fixing each problem as it shows up, until we can explain why a server's memory often stays high after a busy evening."
+readingTime: "~30 min"
 level: "Beginner"
-versions: "clang 21 -O2 for the examples; macOS libmalloc and glibc behaviour described where they differ"
-prereqs: "a terminal and a C compiler; chapter 04 (virtual memory) helps"
-updated: "2026-12-04"
+versions: "glibc 2.41 on Linux 6.12 (Debian 13), with newer versions where they differ"
+prereqs: "chapter 04 (pages, page faults, RSS), and you can read a little C"
+updated: "2026-12-29"
 ---
 
-The Redis documentation has a warning for people who watch their server's memory. Fill an instance with 5 GB of data, then delete the equivalent of 2 GB, and the memory the operating system says the process occupies will probably still be around 5 GB, even though Redis reports about 3 GB in use. The docs add that this is how most `malloc` implementations work, and nothing peculiar to Redis.
+You run a small chat server for your sports club. When Anna writes "Hello everyone", the server keeps the message in memory until it has been sent to all the members who are online. While Anna is connected, the server also keeps a small record for this member. Now and then a member sends a picture.
 
-You can reproduce it in a dozen lines of C. Say you're building a linked list. Every time the program adds an item it calls `malloc(40)`, which asks for 40 bytes and returns the address of a fresh piece that nothing else is using. When the item is done, the program calls `free` on that address to hand the piece back. After a million items you'd expect that freeing all of them would put the program's memory use back where it started.
+On most evenings the server uses very little memory. On Saturday there is a party, and the club's internet connection fails for an hour. The members in the club house keep writing, and a million messages wait in the server's memory. On Sunday they have all been sent and freed, but the server still uses as much memory as it did at the busiest moment.
 
-It doesn't. A program can free every piece it ever asked for and still sit on hundreds of megabytes, and nothing is broken. A piece you free isn't returned to anyone. It's kept somewhere, waiting for the next `malloc`, and that somewhere is the **allocator**, the code behind `malloc` and `free` that every language runtime carries with it.
+A program written in C asks for memory with `malloc(40)`, which returns the address of 40 bytes that nothing else is using. When it no longer needs them, it calls `free` with that address. The code behind these two functions is the **allocator**. It runs inside the server's own process. On most Linux systems it is part of **glibc**, the standard C library, and programs in many other languages use it too.
 
-This chapter follows one question all the way down: when I call `malloc(40)` and later free the piece, where does the memory come from, where does it go, and why doesn't it go back to the system? We'll watch the effect first, build an allocator one problem at a time until it looks like the real ones, and then see what each choice costs and how to look at it on a running program.
+We'll design an allocator in several versions. Each version will fail for our chat server, and the fix will be the next version. The last one is close to glibc, and with it we can explain what happened on Sunday, and what you can do about it.
 
-<SectionHeading n="01" id="free-and-keep">Free everything and keep it all</SectionHeading>
+The measurements come from a Linux virtual machine with four cores on a Mac, which has an Arm processor. In this chapter, 1 KB is 1,024 bytes and 1 MB is 1,024 KB.
 
-<Sub n="1.1" title="Half a gigabyte, freed">
+<SectionHeading n="01" id="why-an-allocator">Version 1: ask the kernel every time</SectionHeading>
 
-Let's make the effect visible. The program below plays the list-builder, with 1 KB nodes instead of 40-byte ones so the effect is big enough to see. It allocates half a million nodes, frees nine out of every ten, then frees the rest, and after each step it asks the operating system how much memory the process is using.
+These are the three things our server stores:
 
-Some background on that number. The **kernel**, the core of the operating system that owns the hardware, gives memory to a program in fixed-size chunks called **pages**: 4 KB on most Linux machines and 16 KB on Apple Silicon Macs. A **process** is one running program, and the kernel counts how many of a process's pages are sitting in RAM right now. That count is the **resident set size**, or **RSS**, and the `ps` command prints it in kilobytes. A fresh page only counts once the program has written something into it, so the program stores one byte into every node.
+| What | Size | How long it is needed |
+|---|---|---|
+| A message | 40 bytes | Until it has been sent, usually less than a second |
+| A member | 100 bytes | Until the member leaves, perhaps for days |
+| A picture | 200,000 bytes | Until it has been sent |
 
-The helper `rss_mb` runs `ps -o rss= -p <our own process id>` (the `=` drops the column heading) and turns kilobytes into megabytes.
+A program gets its memory from the kernel. In [chapter 04](/topics/04-virtual-memory#ask-for-4gb) we used the system call `mmap` to ask for a block of memory. `munmap` gives a block back. In the simplest allocator, `malloc` calls `mmap` and `free` calls `munmap`.
 
-<Predict
-  q="The program allocates 500,000 blocks of 1 KB (about half a gigabyte), frees 90% of them, and then frees the rest. After the very last free, roughly what does the process's RSS show?"
-  options={[
-    "About 1 MB, back to where it started",
-    "About 50 MB, a tenth of the peak",
-    "About 495 MB, where it peaked",
-    "The program crashes: freeing in that order is a bug",
+The kernel hands out memory in pages of 4 KB. A message needs 40 bytes, but it gets a whole page.
+
+<Estimate
+  rows={[
+    { label: "What the messages need", math: "1,000,000 × 40 bytes", value: "38 MB" },
+    { label: "What they get", math: "1,000,000 × 4,096 bytes", value: "3,906 MB" },
   ]}
-  answer={2}
->
-Every block has been freed, and RSS is still at its peak. If you picked the first option, the output below will surprise you, and the rest of the chapter explains where the memory went.
-</Predict>
+  result={{ label: "Share of the memory that is used", value: "1%" }}
+/>
 
-<TryIt what="Allocate 500,000 blocks of 1 KB, free 90%, then free the rest, printing RSS each time" lang="c" toolchain="clang 21 -O2, libmalloc">
+It is also slow. Each message needs two system calls, and a page fault when the server first writes to the new page. On our machine this took about 1,500 ns for one message. The allocator we'll have at the end needs about 4 ns.
+
+So the server should call the kernel rarely, get a lot of memory each time, and divide it up itself.
+
+<SectionHeading n="02" id="bump">Version 2: cut pieces from one large block</SectionHeading>
+
+The memory that an allocator gets from the kernel and divides up is called the **heap**. Linux has a second system call for it. `brk` moves the end of one special block in the process's memory. If the end moves up, the heap grows, and if it moves down, the memory at the end goes back to the kernel.
+
+In Version 2, the allocator gets 132 KB with one call to `brk`. It remembers where the unused part begins. For each `malloc` it returns that address and moves it forward.
+
+The addresses should be multiples of 16, because some processor instructions need that. So the allocator rounds sizes up to a multiple of 16. A message takes 48 bytes and a member takes 112.
+
+<Timeline end={400} unit="B" ticks={[0, 48, 160, 208, 400]}
+  lanes={[
+    { label: "the heap", blocks: [
+      { from: 0, to: 48, tone: "a", label: "hello" }, { from: 48, to: 160, tone: "c", label: "Anna" }, { from: 160, to: 208, tone: "a", label: "thanks" }, { from: 208, to: 400, tone: "idle", label: "unused" },
+    ] },
+  ]}
+  caption="The first bytes of the heap after a message, a member and another message. The numbers are distances from the start of the heap. The next piece will begin at byte 208." />
+
+One system call is now enough for 135,168 / 48 = 2,816 messages, and `malloc` takes only a few instructions.
+
+But this version has no way to use a piece again. When "hello" has been sent, its 48 bytes lie before the unused part, and the allocator never looks back. At 20 messages a second, the heap grows by 20 × 48 = 960 bytes every second. That is 79 MB a day, and nearly all of it holds messages that were sent long ago.
+
+<SectionHeading n="03" id="free-list">Version 3: remember the freed pieces</SectionHeading>
+
+<Sub n="3.1" title="A list of free pieces">
+
+When the server frees a piece, the allocator puts it on a list, the **free list**. `malloc` looks there first, and takes unused memory only when no piece on the list is large enough.
+
+`free` gets an address and nothing else, but the allocator needs to know how long the piece is. So `malloc` writes the size into 8 bytes just before the address that it returns. These 8 bytes are the **header** of the piece. A message now needs 40 + 8 = 48 bytes, and a member needs 100 + 8 = 108, which is rounded up to 112. Those are the sizes we already had.
+
+With the header in front, the addresses that `malloc` returns would be 8, 56 and so on, which aren't multiples of 16. So the allocator leaves the first 8 bytes of the heap empty. In our figures, byte 0 is where the first header begins.
+
+The list needs no extra memory. Nothing uses the inside of a free piece, so the allocator stores there the address of the next free piece.
+
+<Figure caption="One piece of 48 bytes. Each box is 8 bytes. The server gets the address of box 1, just after the header. After free, the allocator uses the same box for the address of the next free piece.">
+<Cells cellWidth={92} rows={[
+  { label: "in use", cells: ["size: 48", "Hello ev", "eryone", "", "", ""], cursor: 0, cursorLabel: "header" },
+  { label: "free", cells: ["size: 48", "next piece", "", "", "", ""], cursor: 1, cursorLabel: "written by the allocator" },
+]} />
+</Figure>
+
+A C program can read the headers of glibc. The lowest bits of the size hold something else, which we'll use in Version 4, so the program removes them.
+
+<TryIt what="Look at the pieces and their headers" lang="c" toolchain="gcc 14.2, glibc 2.41, Debian 13 arm64">
 ```c
 #include <stdio.h>
 #include <stdlib.h>
-#include <unistd.h>
 
-static double rss_mb(void) {
-    char cmd[64]; snprintf(cmd, sizeof cmd, "ps -o rss= -p %d", getpid());
-    FILE *f = popen(cmd, "r"); long kb = 0; fscanf(f, "%ld", &kb); pclose(f);
-    return kb / 1024.0;
+size_t piece_size(void *p) {
+    size_t *header = (size_t *)p - 1;        /* 8 bytes before */
+    return *header & ~(size_t)15;            /* drop the low bits */
 }
 
 int main(void) {
-    enum { N = 500000, SZ = 1024 };
-    static char *p[N];
-    printf("start                    : %6.1f MB\n", rss_mb());
-    for (int i = 0; i < N; i++) { p[i] = malloc(SZ); p[i][0] = 1; }
-    printf("after 500,000 x 1 KB     : %6.1f MB\n", rss_mb());
-    for (int i = 0; i < N; i++) if (i % 10) { free(p[i]); p[i] = NULL; }
-    printf("after freeing 90%%        : %6.1f MB\n", rss_mb());
-    for (int i = 0; i < N; i++) if (p[i]) { free(p[i]); p[i] = NULL; }
-    printf("after freeing the rest   : %6.1f MB\n", rss_mb());
+    char *hello  = malloc(40);               /* a message */
+    char *anna   = malloc(100);              /* a member */
+    char *thanks = malloc(40);               /* a message */
+
+    printf("hello   %p  %zu\n", hello, piece_size(hello));
+    printf("anna    %p  %zu\n", anna, piece_size(anna));
+    printf("thanks  %p  %zu\n", thanks, piece_size(thanks));
+
+    free(hello);                             /* it has been sent */
+    char *next = malloc(40);
+    printf("next    %p  %zu\n", next, piece_size(next));
 }
 ```
 <Output>
-```
-start                    :    1.7 MB
-after 500,000 x 1 KB     :  495.7 MB
-after freeing 90%        :  495.7 MB
-after freeing the rest   :  496.0 MB
+```text
+hello   0xaaaad04f52a0  48
+anna    0xaaaad04f52d0  112
+thanks  0xaaaad04f5340  48
+next    0xaaaad04f52a0  48
 ```
 </Output>
 </TryIt>
 
-Read the four lines in order. The process starts at 1.7 MB. Half a million 1 KB nodes bring it to 495.7 MB, a little over the 488 MB that 500,000 kilobytes comes to. Freeing 90% of the nodes changes nothing at all. Freeing the rest changes nothing either: with every node freed, the process holds slightly more than it did at the peak. On macOS the allocator, `libmalloc`, kept the pages.
+Anna's record begins 48 bytes (`0x30`) after "hello", and "thanks" begins 112 bytes (`0x70`) after Anna. The last message got the address of the first one, because that piece was free again.
 
 </Sub>
 
-<Sub n="1.2" title="Why that isn't a leak">
+<Sub n="3.2" title="Free memory in the wrong sizes">
 
-A **leak** is memory your program has lost track of. It still owns the piece, but no pointer to it exists anymore, so nobody can ever free it, and a leaking program grows for as long as it runs. Here the program freed everything, and whatever holds the 496 MB knows exactly where every piece is, because it's keeping them for the next `malloc`. That's the allocator. The kernel only sees the pages it handed out, and as far as it can tell the process is still using all of them, so RSS stays at its peak.
-
-To see why a layer like this exists at all, we should start with what the kernel is willing to sell.
-
-</Sub>
-
-<SectionHeading n="02" id="why-an-allocator">Why programs need an allocator</SectionHeading>
-
-<Sub n="2.1" title="Pages are the wrong size">
-
-The kernel sells memory by the page, 4 KB or 16 KB at a time, through system calls such as `mmap`. A **system call**, or **syscall**, is a request from your program to the kernel: the CPU stops running your code, switches into the kernel, does the work, and switches back. `mmap` is the one that asks for fresh pages.
-
-Your program doesn't think in pages. It asks for a 40-byte node, a 100-byte string, a 3 KB buffer, millions of times a second. Why not call `mmap` for each?
-
-<Why>Why not ask the kernel for every object?</Why>
-
-Both costs are absurd. Each request would be a syscall, and crossing into the kernel costs about 350 nanoseconds (chapter 07 times it), far more than the work of handing out 40 bytes. And each 40-byte node would take a whole page, so a million nodes would use a million pages: 4 GB with 4 KB pages, 16 GB with 16 KB pages, to store 40 MB of data.
-
-So something has to buy memory from the kernel in big chunks, cut it into the sizes your program asks for, and keep freed pieces on hand, because the next request is probably microseconds away. That's the allocator, and the pool of memory it manages is its **heap**.
-
-</Sub>
-
-<Sub n="2.2" title="What malloc promises">
-
-Before building one, we should write down the contract. `malloc(n)` promises a pointer to `n` usable bytes that no other live allocation overlaps. The pointer is also **aligned**, meaning its address is a multiple of some number (16 on most 64-bit systems), because some CPU instructions run slower or refuse to run on values that straddle such a boundary, and `malloc` can't know what you'll store. `free(p)` promises that the piece at `p` becomes available again.
-
-That's the whole contract. It says nothing about how fast `malloc` is, where the piece will be, or whether freed memory ever leaves the process. An allocator can choose any of those, and a surprising number of production incidents come from the choices. Let's start with the simplest allocator that keeps the promise.
-
-</Sub>
-
-<SectionHeading n="03" id="building-one">Building an allocator, one problem at a time</SectionHeading>
-
-Each version below fixes the one before it and creates a new problem. Real allocators are the sum of all four.
-
-<Sub n="3.1" title="The bump allocator">
-
-The simplest allocator takes one big chunk and keeps a pointer to the first unused byte. To allocate `n` bytes, it returns the pointer and moves it forward by `n`. That's a **bump allocator**, and it's about as fast as an allocator can get: a couple of instructions per call.
-
-<Why>Why can't a bump allocator free?</Why>
-
-The pointer only moves forward. Once it has passed a node, nothing records that the node's bytes are available again, so the memory stays used until the whole chunk is thrown away. A program that allocates and frees in a loop would eat through the chunk and run out.
-
-</Sub>
-
-<Sub n="3.2" title="Free lists, and fragmentation">
-
-So we remember freed pieces. When the program frees one, the allocator links it into a **free list**, a list of pieces ready for reuse, and `malloc` checks that list before it bumps the pointer. Here's one page, first with the bump pointer alone and then with a free list:
+Now several members write, and then Cem joins.
 
 <Scene
-  title="One page: bump pointer, then a free list, then a hole that's too small"
+  title="A list of small pieces and a request for a larger one"
+  itemWidth={92}
   regions={[
-    { id: "prog", label: "Your program", sub: "live blocks", col: 0, row: 0 },
-    { id: "page", label: "The allocator's page", sub: "unused space, handed out from the front", col: 1, row: 0 },
-    { id: "lost", label: "Forgotten", sub: "freed, but nobody can find it", col: 0, row: 1 },
-    { id: "free", label: "Free list", sub: "freed blocks, ready for reuse", col: 1, row: 1 },
+    { id: "use", label: "In use", col: 0, row: 0, span: 2 },
+    { id: "end", label: "Unused end", col: 2, row: 0 },
+    { id: "list", label: "Free list", col: 0, row: 1, span: 3 },
   ]}
-  itemWidth={96}
   frames={[
-    { caption: "The kernel has given the allocator one page. A pointer marks the front of the unused space. This is a **bump allocator**.",
-      items: [{ id: "un", at: "page", label: "unused", sub: "a whole page", tone: "dim" }],
-      focus: ["page"] },
-    { caption: "Your program calls `malloc(40)` for a list node. The allocator returns the pointer and bumps it forward by 40 bytes.",
-      add: [{ id: "a", at: "prog", label: "node a", sub: "40 B", tone: "new" }],
-      change: [{ id: "un", sub: "pointer moved on" }],
-      focus: ["prog"], arrow: { from: "page", to: "prog", label: "malloc(40)" } },
-    { caption: "Then `malloc(100)` for a string. Same move: return the pointer, bump it by 100.",
-      add: [{ id: "b", at: "prog", label: "string b", sub: "100 B", tone: "new" }],
-      change: [{ id: "a", tone: "default" }],
-      focus: ["prog"], arrow: { from: "page", to: "prog", label: "malloc(100)" } },
-    { caption: "The program calls `free(a)`. The bump pointer is already past node a and can't go back, so those 40 bytes are forgotten for good.",
-      change: [{ id: "b", tone: "default" }, { id: "a", at: "lost", tone: "bad", sub: "lost" }],
-      focus: ["lost"] },
-    { caption: "Add a **free list**. Now `free(a)` links the block into the list instead, and the allocator can find it again.",
-      change: [{ id: "a", at: "free", tone: "ok", sub: "40 B, free" }],
-      focus: ["free"] },
-    { caption: "The program calls `malloc(100)` again. The only free block is 40 bytes, too small, so a new string is carved from the page and the 40-byte block stays behind as a **hole**.",
-      add: [{ id: "c", at: "prog", label: "string c", sub: "100 B", tone: "new" }],
-      change: [{ id: "a", tone: "dim", sub: "40 B hole" }],
-      focus: ["free", "page"], arrow: { from: "page", to: "prog", label: "malloc(100)" } },
-    { caption: "Only a request that fits can use the hole. A later `malloc(40)` does, so block a is reused.",
-      change: [{ id: "a", at: "prog", label: "node a", sub: "40 B, reused", tone: "new" }, { id: "c", tone: "default" }],
-      focus: ["prog"], arrow: { from: "free", to: "prog", label: "malloc(40)" } },
+    { caption: "The heap holds four messages and the records of Anna and Ben. The free list is empty.",
+      items: [
+        { id: "h", at: "use", label: "hello", sub: "48 bytes" },
+        { id: "a", at: "use", label: "Anna", sub: "112 bytes", tone: "ok" },
+        { id: "i", at: "use", label: "hi", sub: "48 bytes" },
+        { id: "o", at: "use", label: "ok", sub: "48 bytes" },
+        { id: "y", at: "use", label: "bye", sub: "48 bytes" },
+        { id: "b", at: "use", label: "Ben", sub: "112 bytes", tone: "ok" },
+        { id: "u", at: "end", label: "unused", tone: "dim", sub: "the rest" },
+      ] },
+    { caption: "All four messages have been sent, and the server frees them. The list now has four pieces of 48 bytes, 192 bytes in total.",
+      change: [{ id: "h", at: "list", label: "free", tone: "dim" }, { id: "i", at: "list", label: "free", tone: "dim" }, { id: "o", at: "list", label: "free", tone: "dim" }, { id: "y", at: "list", label: "free", tone: "dim" }],
+      focus: ["list"], arrow: { from: "use", to: "list", label: "free ×4" } },
+    { caption: "Anna writes again. The first piece on the list is large enough, so the new message goes there.",
+      change: [{ id: "h", at: "use", label: "great!", tone: "new" }], focus: ["use"], arrow: { from: "list", to: "use", label: "malloc(40)" } },
+    { caption: "That message is sent and freed too. Then Cem joins, and the new record needs 112 bytes. Each piece on the list is 48 bytes long, so none of them fits.",
+      change: [{ id: "h", at: "list", label: "free", tone: "bad" }, { id: "i", tone: "bad" }, { id: "o", tone: "bad" }, { id: "y", tone: "bad" }], focus: ["list"] },
+    { caption: "The allocator cuts a new piece from the end. The heap grows, although 192 bytes are free.",
+      add: [{ id: "c", at: "use", label: "Cem", sub: "112 bytes", tone: "new" }],
+      change: [{ id: "h", tone: "dim" }, { id: "i", tone: "dim" }, { id: "o", tone: "dim" }, { id: "y", tone: "dim" }], focus: ["use"], arrow: { from: "end", to: "use", label: "malloc(100)" } },
   ]}
 />
 
-Memory gets reused now, and a new problem shows up in frame 6: free a 40-byte node, then ask for 100 bytes, and the hole is no use. Do that for a few hours with mixed sizes and the heap can end up full of free pieces that are each too small for what's being asked. That waste is **fragmentation**: plenty of free memory in total, none of it in a usable shape.
+This is **fragmentation**, which we met in chapter 04 when free RAM lay in pieces of the wrong size. After the party the list has a million pieces, and none of them is large enough for one more member.
 
 </Sub>
 
-<Sub n="3.3" title="Size classes">
+<SectionHeading n="04" id="split-merge">Version 4: join neighbours and cut pieces</SectionHeading>
 
-Real allocators avoid most of that by rounding. Every request goes up to one of a fixed set of sizes (say 8, 16, 32, 48, 64 bytes, then coarser steps), and each of these **size classes** keeps its own free list. A request for 40 bytes gets a 48-byte block.
+"hi", "ok" and "bye" lie next to each other in the heap, so their three free pieces are one free area of 144 bytes. If the allocator joins them, Cem's record fits. The part that is left over becomes a free piece of its own.
 
-<Figure caption="malloc(40) rounds up to the 48-byte class. The 8 spare bytes are waste inside a block, invisible to your program and real in your RSS.">
-<Cells
-  cellWidth={54}
-  rows={[
-    { label: "size classes", cells: ["8", "16", "32", "48", "64", "80", "96", "112", "128"], cursor: 3, cursorLabel: "malloc(40) rounds up here" },
+<Timeline end={480} unit="B" ticks={[0, 48, 160, 208, 256, 304, 416]}
+  lanes={[
+    { label: "freed", blocks: [
+      { from: 0, to: 48, tone: "idle", label: "48" }, { from: 48, to: 160, tone: "c", label: "Anna" }, { from: 160, to: 208, tone: "idle", label: "48" }, { from: 208, to: 256, tone: "idle", label: "48" }, { from: 256, to: 304, tone: "idle", label: "48" }, { from: 304, to: 416, tone: "c", label: "Ben" }, { from: 416, to: 480, tone: "idle", label: "unused" },
+    ] },
+    { label: "joined", blocks: [
+      { from: 0, to: 48, tone: "idle", label: "48" }, { from: 48, to: 160, tone: "c", label: "Anna" }, { from: 160, to: 304, tone: "idle", label: "144" }, { from: 304, to: 416, tone: "c", label: "Ben" }, { from: 416, to: 480, tone: "idle", label: "unused" },
+    ] },
+    { label: "Cem joins", blocks: [
+      { from: 0, to: 48, tone: "idle", label: "48" }, { from: 48, to: 160, tone: "c", label: "Anna" }, { from: 160, to: 272, tone: "b", label: "Cem" }, { from: 272, to: 304, tone: "idle", label: "32" }, { from: 304, to: 416, tone: "c", label: "Ben" }, { from: 416, to: 480, tone: "idle", label: "unused" },
+    ] },
   ]}
-/>
+  caption="The same heap three times. Three neighbours become one piece of 144 bytes. Cem takes 112 of them and 32 are left. The piece at the start can't be joined, because Anna's record is in between." />
+
+<Why>How does the allocator find the neighbours?</Why>
+
+To find the neighbour on the right, the allocator adds the size of the piece to its position. When "ok" at byte 208 is freed, the next piece begins at 208 + 48 = 256.
+
+To find the neighbour on the left, it needs to know two more things. Every size is a multiple of 16, so the lowest bits of a header are always zero. The allocator uses one of these bits as a mark that says whether the piece before it is in use. If that piece is free, its size is also stored in its last 8 bytes, just in front of the header of the freed piece. The allocator goes back by that amount.
+
+Whether the right neighbour is free is written in the same way, in the header that follows it.
+
+<Figure caption="A free piece of 48 bytes and the header after it. The size is stored at both ends of the free piece. The mark in Ben's header is 0, which means that the piece before it is free.">
+<Cells cellWidth={98} rows={[
+  { label: "bytes 256+", cells: ["size: 48", "next piece", "prev. piece", "", "", "size: 48", "112, mark 0"], cursor: 6, cursorLabel: "Ben's header" },
+]} />
 </Figure>
 
-Any freed 48-byte block now fits the next 48-byte request exactly, so the hole problem from 3.2 mostly goes away. And "find a block that fits" becomes an array index: the allocator works out the class number and looks at that class's list.
+The list now links in both directions, so that a piece can be taken out of the middle. A free piece needs four boxes for all this, so 32 bytes is the smallest piece that glibc makes.
 
-<Why>What does rounding cost?</Why>
+Joining takes the same few steps in a small heap and in a large one. Finding a piece takes longer as the list grows. On a busy evening the list may have 10,000 pieces that are too small for a member. If looking at one takes 5 ns, a single `malloc(100)` can take 50 µs before it reaches the end of the list.
 
-Memory. With classes of 16 and 32, a 17-byte request gets a 32-byte block and nearly half of it is wasted. That sounds bad, but on a typical mix of sizes the waste is modest, and it usually costs less than the fragmentation it prevents. Allocation also becomes a pop from a list and freeing a push, with no searching.
+<SectionHeading n="05" id="size-lists">Version 5: a list for every size</SectionHeading>
 
-</Sub>
+<Sub n="5.1" title="Look in the right list">
 
-<Sub n="3.4" title="Threads, caches and arenas">
+The allocator can keep many lists, one for each size. Small sizes are multiples of 16, so there is a list for pieces of 32 bytes, one for 48, one for 64, and so on. The size of the request tells the allocator which list to use, and it takes the first piece there. If that list is empty, it cuts a piece from the next larger size that has one.
 
-So far one program has been doing one thing at a time. A real server runs many **threads**, separate lines of execution inside one process that can run on different CPU cores at the same moment, and every one of them calls `malloc`.
+A separate list for each of the many large sizes would be too much. From 1,024 bytes up, glibc puts a range of sizes in each list and keeps it sorted, so that it can take the smallest piece that is large enough.
 
-If all threads share one free list per size class, two of them could pop the same block at the same instant, so the list needs a **lock**, a guard that lets one thread in at a time while the others wait. On a busy server the waiting is the cost (chapter 13 measures what lock contention does).
-
-So modern allocators, including tcmalloc, jemalloc, mimalloc, glibc's `malloc` and macOS's libmalloc, give each thread a **thread cache**: a small private stock of free blocks for each size class that only that thread touches. (libmalloc keeps one stock per CPU core instead of per thread, which solves the same problem.) Taking a block from it needs no lock, and none of the slower **atomic operations**, the special CPU instructions threads use to coordinate. Only when the cache runs dry does the thread go to the shared **central heap** behind it, and it takes a whole batch of blocks in one trip, so one lock acquisition pays for many later allocations. When the cache grows too big, the thread hands a batch back.
-
-<Picture
-  src="/images/chapters/05-allocators/tcmalloc-per-thread-size-class-lists.png"
-  alt="A row of boxes labelled size-class 0, size-class 1 up to size-class M, each with a chain of boxes labelled Object hanging below it"
-  caption="One thread's cache, as Google's tcmalloc documentation draws it: a free list per size class, each a chain of free blocks waiting to be handed out.. Only this thread ever touches these lists, so neither a malloc nor a free needs a lock."
-  credit="Image: TCMalloc documentation, Google, Apache 2.0"
-  href="https://github.com/google/tcmalloc/blob/master/docs/design.md"
-  narrow
-  paper
-/>
-
-Some allocators go a step further and run several **arenas**, independent heaps that each have their own central lists and lock, so threads spread across them instead of queuing at one. (Section 7 uses the word arena for a different idea, so hold on to this meaning: several heaps, side by side.) Every design here buys speed by letting memory sit where only one thread can use it, and we'll see that bill come due in 4.2.
-
-Now we have all the pieces: size classes, thread caches, a central heap behind them, and the kernel behind that. Let's follow one `malloc(40)` through all of it.
-
-<Picture
-  src="/images/chapters/05-allocators/tcmalloc-front-middle-back-end.png"
-  alt="TCMalloc architecture: user code on the left, then a front end with per-thread and per-CPU caches, a middle end with a transfer cache around a central free list, a back end with a legacy page heap and a hugepage-aware page heap, and the OS on the right"
-  caption="The same layers in a production allocator, Google's tcmalloc.. User code calls the front end, a cache of free blocks per thread or per CPU core. The middle end moves blocks between those caches and the central free lists in batches, and the back end asks the operating system for whole pages."
-  credit="Image: TCMalloc documentation, Google, Apache 2.0"
-  href="https://github.com/google/tcmalloc/blob/master/docs/design.md"
-  paper
-/>
+<Figure caption="The free lists after our four messages were freed and the neighbours joined. A message takes the piece at byte 0. A new member finds the list for 112 empty and cuts the piece of 144.">
+<Tree nodeWidth={128} root={{ label: "free lists", accent: true, children: [
+  { label: "48 bytes", children: [{ label: "at byte 0", accent: true }] },
+  { label: "112 bytes", sub: "empty", dim: true },
+  { label: "144 bytes", children: [{ label: "at byte 160", accent: true }] },
+  { label: "1,024 and more", sub: "sorted, empty", dim: true },
+] }} />
+</Figure>
 
 </Sub>
 
-<SectionHeading n="04" id="malloc-path">One malloc call, step by step</SectionHeading>
+<Sub n="5.2" title="Wait before joining small pieces">
 
-<Sub n="4.1" title="Fast path, then slow path">
+A chat server frees a message and needs the same size again a moment later. If the allocator joins the freed piece with its neighbours, it has to cut the result again. So glibc doesn't join the smallest pieces straight away. Pieces of up to 128 bytes, which includes our messages and members, go to separate **fast lists**. Until glibc joins them, other sizes can't use this memory. It joins them in three cases: the program asks for about 1,024 bytes or more, a freed piece and its neighbours together reach 64 KB, or the unused end of the heap is too small for a request.
 
-Most calls finish in a few nanoseconds and a few fall through to slower paths. To watch both, suppose a thread has never asked for a 48-byte block, and follow its first `malloc(40)` and then its second. One new word first: a **span** is a run of pages the allocator sets aside to cut into blocks of a single size.
+<Checkpoint n={1}
+  have={[
+    "Most requests need no system call.",
+    "Freed pieces are found by their size and used again.",
+    "Neighbours are joined, so large pieces can form again.",
+  ]}
+  broken="A picture of 200,000 bytes gets a piece of the same heap, and there it can keep the heap from shrinking."
+  q="The heap has two free pieces of 48 bytes, at byte 0 and at byte 160, and Anna's 112 bytes are between them. Anna leaves. How large is the free piece after everything has been joined?"
+>
+208 bytes: 48 + 112 + 48. That is our design so far. In glibc, small pieces wait on
+other lists first, so they are joined later.
+</Checkpoint>
+
+</Sub>
+
+<SectionHeading n="06" id="large">Version 6: get pictures from the kernel</SectionHeading>
+
+A member sends a picture, and then Dan joins. In our design both get memory from the end of the heap.
+
+<Timeline end={300} unit="KB" ticks={[0, 50, 100, 150, 200, 250, 300]}
+  lanes={[
+    { label: "picture in use", blocks: [
+      { from: 0, to: 60, tone: "a", label: "messages" }, { from: 60, to: 256, tone: "d", label: "picture" }, { from: 256, to: 259, tone: "c" }, { from: 259, to: 300, tone: "idle", label: "unused" },
+    ] },
+    { label: "picture freed", blocks: [
+      { from: 0, to: 60, tone: "a", label: "messages" }, { from: 60, to: 256, tone: "idle", label: "free, can't go back" }, { from: 256, to: 259, tone: "bad" }, { from: 259, to: 300, tone: "idle", label: "unused" },
+    ] },
+  ]}
+  caption="The narrow block after the picture is Dan's record, drawn wider than its 112 bytes. brk can only move the end of the heap, so 196 KB stays with the server while Dan is online." />
+
+Version 1 works well for a picture. The picture needs 49 pages and nearly fills the last one. The kernel can place it anywhere, and `munmap` gives all of it back. So when a large request doesn't fit in the free memory of the heap, glibc gets it with `mmap`. At the start, large means 128 KB or more.
+
+But each new picture needs two system calls and 49 page faults. On our machine that took <Hover tip="We wrote one byte to each page. If the program writes the whole picture, both numbers are 2 to 3 µs higher.">about 17 µs</Hover>, and a piece of the same size that was already in the heap took about 0.2 µs.
+
+A server that handles pictures all day would pay this every time, so glibc changes the limit while the program runs. You can watch it with three pictures, one after another:
+
+<TryIt what="Three pictures and the system calls for them" lang="c" toolchain="gcc 14.2, glibc 2.41, Debian 13 arm64">
+```c
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+int main(void) {
+    for (int i = 0; i < 3; i++) {
+        write(1, "picture\n", 8);
+        char *picture = malloc(200000);
+        memset(picture, 1, 200000);
+        free(picture);
+    }
+}
+```
+<Output>
+```text
+$ gcc -o pic pic.c
+$ strace -e trace=brk,mmap,munmap ./pic 2>&1 \
+    | tail -n 9 | sed 's/PROT.*0)/...)/'
+picture
+brk(NULL)                               = 0xaaaae7f28000
+brk(0xaaaae7f49000)                     = 0xaaaae7f49000
+mmap(NULL, 200704, ...) = 0xffff89fff000
+munmap(0xffff89fff000, 200704)          = 0
+picture
+brk(0xaaaae7f79000)                     = 0xaaaae7f79000
+picture
++++ exited with 0 +++
+```
+</Output>
+</TryIt>
+
+`strace` prints the system calls of a program, and `sed` shortens the long line. The two `brk` calls at the top create the heap, which glibc does at the first `malloc` of any size. The first picture came from `mmap` and went back with `munmap`. When it was freed, glibc raised the limit to 200,704 bytes, because the program seems to use this size for short-lived data. The second picture is below the new limit, so the heap grew with `brk`. The third used the piece of the second and needed no system call.
+
+The limit can rise to 32 MB. A server that starts by freeing one picture of 10 MB has a limit of at least 10 MB from then on. After that, its smaller pictures are in the heap, where a member's record can keep them from going back. If that is a problem, the environment variable `MALLOC_MMAP_THRESHOLD_` fixes the limit. Then every large picture costs the 17 µs again.
+
+<SectionHeading n="07" id="threads">Version 7: many threads at once</SectionHeading>
+
+<Sub n="7.1" title="Two threads take the same piece">
+
+Our server gets more members, so we give each chat room its own <Hover tip="A thread is one stream of instructions inside a process. All threads of a process share its memory, and several can run at the same time on different cores. Chapter 06 covers them.">thread</Hover>. All threads share the heap and its lists.
 
 <Scene
-  title="malloc(40): the slow first call, then the fast ones"
+  title="Two threads need 48 bytes at the same moment"
+  itemWidth={124}
   regions={[
-    { id: "prog", label: "Your code", col: 0, row: 0 },
-    { id: "cache", label: "This thread's cache", sub: "no lock", col: 1, row: 0 },
-    { id: "central", label: "Central heap", sub: "shared, takes a lock", col: 0, row: 1 },
-    { id: "kernel", label: "Kernel", sub: "mmap: a syscall", col: 1, row: 1 },
+    { id: "t1", label: "Room 1", sub: "on core 1", col: 0, row: 0 },
+    { id: "list", label: "List for 48 bytes", sub: "shared", col: 1, row: 0 },
+    { id: "t2", label: "Room 2", sub: "on core 2", col: 2, row: 0 },
   ]}
-  itemWidth={112}
   frames={[
-    { caption: "Your code calls `malloc(40)`. The allocator rounds 40 up to the **48-byte class**, a quick calculation with nothing to search, and looks in this thread's cache for a free 48-byte block. There is none: this thread has never needed one.",
+    { caption: "The list has one free piece, at byte 0. Both rooms have a new message.",
       items: [
-        { id: "req", at: "prog", label: "malloc(40)", sub: "→ 48 B class", tone: "accent" },
-        { id: "pages", at: "kernel", label: "fresh pages", sub: "not yet handed out", tone: "dim" },
-      ],
-      focus: ["cache"], arrow: { from: "prog", to: "cache", label: "malloc(40)" } },
-    { caption: "The empty cache refills from the **central heap**. Every thread shares it, so the refill takes a lock, and this is where threads can end up waiting for each other. The central heap has no free 48-byte blocks either.",
-      focus: ["central"], arrow: { from: "cache", to: "central", label: "refill" } },
-    { caption: "So the central heap asks the kernel for memory with `mmap`. That's a syscall, about 350 ns just to cross into the kernel.",
-      change: [{ id: "pages", tone: "accent" }],
-      focus: ["kernel"], arrow: { from: "central", to: "kernel", label: "mmap" } },
-    { caption: "The pages arrive as a **span**. The central heap cuts some of it into 48-byte blocks and hands a whole **batch** to the thread's cache in one trip, so the next calls won't need to come back here.",
-      change: [{ id: "pages", at: "central", label: "rest of span", sub: "still uncut", tone: "dim" }],
-      add: [
-        { id: "s1", at: "cache", label: "48 B block", sub: "free", tone: "new" },
-        { id: "s2", at: "cache", label: "48 B block", sub: "free", tone: "new" },
-        { id: "s3", at: "cache", label: "48 B block", sub: "free", tone: "new" },
-      ],
-      focus: ["cache"], arrow: { from: "central", to: "cache", label: "batch" } },
-    { caption: "The cache pops one block and `malloc` returns its address. The slow trip was paid once for the whole batch.",
-      remove: ["req"],
-      change: [{ id: "s1", at: "prog", label: "your node", sub: "40 of 48 B used", tone: "accent" }, { id: "s2", tone: "default" }, { id: "s3", tone: "default" }],
-      focus: ["prog"], arrow: { from: "cache", to: "prog", label: "block" } },
-    { caption: "Later your code calls `free`. The block goes straight back on this thread's list: no lock, no kernel.",
-      change: [{ id: "s1", at: "cache", label: "48 B block", sub: "free", tone: "ok" }],
-      focus: ["cache"], arrow: { from: "prog", to: "cache", label: "free" } },
-    { caption: "The next `malloc(40)` pops the same block again. Most calls in a running program look like this one.",
-      change: [{ id: "s1", at: "prog", label: "your node", sub: "40 of 48 B used", tone: "accent" }],
-      focus: ["prog"], arrow: { from: "cache", to: "prog", label: "malloc(40)" } },
-  ]}
-/>
-
-The first call took every slow step, a lock and a syscall among them, and bought a whole batch of blocks. The calls after it took only the fast path, with no kernel and no lock. The eight or so nanoseconds per call that section 7.1 lists are almost all that fast path: a size-class computation, a list pop and a little bookkeeping.
-
-`free` runs the same route in reverse, and it's quick when the block goes back to the cache it came from. That's not always where it ends up.
-
-</Sub>
-
-<Sub n="4.2" title="Freeing on another thread">
-
-The thread that frees a block isn't always the one that allocated it. In a common server pattern a **producer** thread allocates objects and passes them through a queue to a **consumer** thread, which frees them. In most allocators `free` puts the block in the cache of whichever thread calls it, wherever the block came from, and that's expensive for the producer. Here are three 48-byte blocks in the producer's cache and two spares in the central heap:
-
-<Scene
-  title="Allocate on one thread, free on another"
-  regions={[
-    { id: "a", label: "Thread A's cache", sub: "the producer", col: 0, row: 0 },
-    { id: "c", label: "Central heap", sub: "shared, takes a lock", col: 1, row: 0 },
-    { id: "b", label: "Thread B's cache", sub: "the consumer", col: 2, row: 0 },
-    { id: "use", label: "In use", sub: "nodes passed from A to B through a queue", col: 0, row: 1, span: 3 },
-  ]}
-  itemWidth={84}
-  frames={[
-    { caption: "Thread A builds nodes, and it has three free blocks in its own cache. Thread B only consumes: it will never call `malloc` for this size.",
-      items: [
-        { id: "b1", at: "a", label: "block 1" },
-        { id: "b2", at: "a", label: "block 2" },
-        { id: "b3", at: "a", label: "block 3" },
-        { id: "b7", at: "c", label: "block 7" },
-        { id: "b8", at: "c", label: "block 8" },
-      ],
-      focus: ["a"] },
-    { caption: "A allocates three nodes from its own cache and hands them to B through a queue.",
-      change: [{ id: "b1", at: "use", tone: "accent" }, { id: "b2", at: "use", tone: "accent" }, { id: "b3", at: "use", tone: "accent" }],
-      focus: ["use"], arrow: { from: "a", to: "use", label: "malloc ×3" } },
-    { caption: "B finishes with the nodes and calls `free`. The blocks land in **B's** cache, not A's.",
-      change: [{ id: "b1", at: "b", tone: "ok" }, { id: "b2", at: "b", tone: "ok" }, { id: "b3", at: "b", tone: "ok" }],
-      focus: ["b"], arrow: { from: "use", to: "b", label: "free" } },
-    { caption: "A's cache is now empty, because nothing ever comes back to it. A has to refill from the central heap: the slow path, with its lock.",
-      change: [{ id: "b7", at: "a", tone: "new" }, { id: "b8", at: "a", tone: "new" }],
-      focus: ["c", "a"], arrow: { from: "c", to: "a", label: "refill" } },
-    { caption: "Every round goes the same way, so B's cache fills with blocks that B will never allocate from. They're free and nobody else can use them: they're **stranded**.",
-      change: [{ id: "b7", at: "b", tone: "bad", sub: "stranded" }, { id: "b8", at: "b", tone: "bad", sub: "stranded" }, { id: "b1", tone: "bad", sub: "stranded" }, { id: "b2", tone: "bad", sub: "stranded" }, { id: "b3", tone: "bad", sub: "stranded" }],
-      focus: ["b"] },
-    { caption: "Only when B's cache overflows does it flush a batch back to the central heap. Until then the memory counts toward your RSS and does no work.",
-      change: [{ id: "b7", at: "c", tone: "ok", sub: "" }, { id: "b8", at: "c", tone: "ok", sub: "" }, { id: "b1", at: "c", tone: "ok", sub: "" }, { id: "b2", at: "c", tone: "ok", sub: "" }, { id: "b3", at: "c", tone: "ok", sub: "" }],
-      focus: ["c"], arrow: { from: "b", to: "c", label: "flush" } },
-  ]}
-/>
-
-The producer pays a refill, with its lock, every round. In some allocators (mimalloc is one) the consumer's `free` is slower too, because a block owned by another thread has to be sent back with an atomic operation. Meanwhile memory piles up, and that's how a long-running service's memory can climb with no leak: freed memory sits in one thread's cache or one arena where the other threads can't reuse it, and the kernel never gets it back. glibc has a setting, `MALLOC_ARENA_MAX`, that caps how many arenas it creates, and people switch allocators over this too, to jemalloc (Redis ships it as its default on Linux) or Google's tcmalloc. If you can, free a block on the thread that allocated it.
-
-Everything so far has been about small blocks. Big ones are handled differently.
-
-</Sub>
-
-<Sub n="4.3" title="Why big allocations behave differently">
-
-Past a threshold (128 KB in glibc by default) allocators stop carving from their own heap and call `mmap` for that one block directly. When the block is freed, `munmap`, the syscall that hands pages back, returns it to the kernel. glibc also raises the threshold by itself after you free a big block, so the exact point moves, but the idea holds: big blocks skip the size classes and the caches.
-
-You can see the change of path in the cost. On a fast laptop, `malloc` plus `free` of 256 bytes takes about 8 ns, and the same pair at 64 KB takes about 70 ns, nearly nine times as much. One syscall costs about 350 ns, more than that whole 70, so the kernel isn't causing the jump. Most likely macOS's allocator keeps recently freed big blocks for reuse instead of returning them each time, and its big-block code just does more work per call.
-
-That's one allocator in a loop with a single size. A program that keeps asking for fresh big buffers can pay far more, because each allocation can be an `mmap` and each free a `munmap`. Then there are the pages themselves. Section 1.1 said a fresh page only counts once something is written into it, because the kernel supplies the real memory at that first write: the CPU stops your program, the kernel finds and zeroes a page, and your program carries on. That interruption is a **page fault**, and one on a first touch costs about 686 ns (chapter 04 measures it), for every page of every new block. A loop like that can spend most of its time in the kernel, and the fix is to allocate one buffer and reuse it.
-
-That's how fast the allocator hands memory out. The memory it keeps is the other half, and it explains the 496 MB from the start of the chapter.
-
-</Sub>
-
-<SectionHeading n="05" id="rss">Why RSS never comes down</SectionHeading>
-
-<Sub n="5.1" title="One survivor pins a page">
-
-The allocator gets memory from the kernel in pages and hands it out in small blocks. Giving it back only works in whole pages, because the kernel sells and takes back nothing smaller. So an allocator can return a page only if **every** block on it is free. Here's a burst of 1 KB nodes like the ones in the opening program, drawn on a toy heap with 4 KB pages, four nodes to a page:
-
-<Scene
-  title="A burst that leaves RSS high"
-  regions={[
-    { id: "p1", label: "Page 1", sub: "4 KB", col: 0, row: 0 },
-    { id: "p2", label: "Page 2", sub: "4 KB", col: 1, row: 0 },
-    { id: "p3", label: "Page 3", sub: "4 KB", col: 2, row: 0 },
-    { id: "kernel", label: "Back with the kernel", sub: "pages here no longer count in RSS", col: 0, row: 1, span: 3 },
-  ]}
-  itemWidth={64}
-  frames={[
-    { caption: "A burst of traffic allocates twelve 1 KB nodes. They fill three pages, so RSS has grown by 12 KB and every node is live.",
-      items: [
-        { id: "n1", at: "p1", label: "n1", tone: "accent" }, { id: "n2", at: "p1", label: "n2", tone: "accent" },
-        { id: "n3", at: "p1", label: "n3", tone: "accent" }, { id: "n4", at: "p1", label: "n4", tone: "accent" },
-        { id: "n5", at: "p2", label: "n5", tone: "accent" }, { id: "n6", at: "p2", label: "n6", tone: "accent" },
-        { id: "n7", at: "p2", label: "n7", tone: "accent" }, { id: "n8", at: "p2", label: "n8", tone: "accent" },
-        { id: "n9", at: "p3", label: "n9", tone: "accent" }, { id: "n10", at: "p3", label: "n10", tone: "accent" },
-        { id: "n11", at: "p3", label: "n11", tone: "accent" }, { id: "n12", at: "p3", label: "n12", tone: "accent" },
+        { id: "a", at: "t1", label: "malloc(40)", tone: "accent" },
+        { id: "p", at: "list", label: "byte 0", sub: "first piece" },
+        { id: "b", at: "t2", label: "malloc(40)", tone: "accent" },
       ] },
-    { caption: "The burst ends and the program frees ten of the twelve nodes. The allocator puts them on its free lists, shown dim. Two nodes live on: n2 on page 1 and n6 on page 2.",
-      change: [
-        { id: "n1", tone: "dim" }, { id: "n3", tone: "dim" }, { id: "n4", tone: "dim" },
-        { id: "n5", tone: "dim" }, { id: "n7", tone: "dim" }, { id: "n8", tone: "dim" },
-        { id: "n9", tone: "dim" }, { id: "n10", tone: "dim" }, { id: "n11", tone: "dim" }, { id: "n12", tone: "dim" },
-      ] },
-    { caption: "Page 3 has no live node left, so the allocator can give the whole page back, and RSS drops by 4 KB (if the allocator chooses to).",
-      change: [
-        { id: "n9", at: "kernel" }, { id: "n10", at: "kernel" }, { id: "n11", at: "kernel" }, { id: "n12", at: "kernel" },
-      ],
-      focus: ["kernel"] },
-    { caption: "Pages 1 and 2 can't go back. n2 and n6 are still in use, and the kernel takes whole pages only. RSS is 8 KB while the program is using 2 KB: **one survivor pins its page**.",
-      change: [{ id: "n2", tone: "bad" }, { id: "n6", tone: "bad" }],
-      focus: ["p1", "p2"] },
+    { caption: "Room 1 reads the start of the list and finds the piece at byte 0. It hasn't taken it out of the list yet.",
+      change: [{ id: "a", label: "found byte 0" }], focus: ["list"], arrow: { from: "t1", to: "list", label: "first piece?" } },
+    { caption: "Room 2 reads the list at the same moment and finds the same piece.",
+      change: [{ id: "b", label: "found byte 0" }], focus: ["list"], arrow: { from: "t2", to: "list", label: "first piece?" } },
+    { caption: "Both take it from the list and write their message to byte 0. One message overwrites the other.",
+      change: [{ id: "a", label: "writes \"hi\"", sub: "to byte 0", tone: "bad" }, { id: "b", label: "writes \"bye\"", sub: "to byte 0", tone: "bad" }], remove: ["p"], focus: ["t1", "t2"] },
   ]}
 />
 
-Now scale that up to the opening program. It allocated 1 KB nodes one after another, so consecutive nodes sit about 1,024 bytes apart, and with 16 KB pages, as on Apple Silicon, that's roughly 16 nodes to a page. It kept every tenth node alive, and any run of 16 consecutive nodes contains one of those survivors, so every page was pinned and none of the 496 MB could go back. After the final frees every page was entirely free and could have gone back, but libmalloc kept them anyway. Returning memory costs a syscall, and the program will probably ask for memory again soon, so allocators hold a stock of free pages and give them back lazily, if at all.
+A **lock** prevents this. A thread takes the lock before it uses the lists and releases it afterwards. Any other thread that wants the lock has to wait.
 
-That's how a process can sit at 4 GB of RSS with 400 MB of live data. There's no leak and no allocator bug, and no statistic inside your application shows it. The usual signature is memory that climbs during a burst of traffic and never recovers.
+We can switch off the parts of glibc that come next in our design, and measure what sharing costs. In this test, each thread stores 20 messages, frees them, and repeats. With one thread, a message took 12 ns. With four threads on four cores, each thread needed about 130 ns per message.
 
-<Callout label="Common mistake" kind="warn">
-Calling a flat, high RSS a leak. A leak keeps growing, while fragmentation climbs during a burst and then holds.
-</Callout>
-
-<Why>What can you do about it?</Why>
-
-Three things, roughly in order of practicality. Put the burst's objects in their own arena and drop it whole when the burst ends (7.2 builds one). Call `malloc_trim` on glibc, which asks the allocator to hand back whatever pages it can. Or restart the process, which many systems do and which is less embarrassing than it sounds.
+Taking turns explains 4 × 12 = 48 ns of this. When we kept all four threads on one core, they needed 47 ns. The other 80 ns or so is added when the threads run on different cores, where the lock and the lists have to move from one core's cache to another's.
 
 </Sub>
 
-<Sub n="5.2" title="What malloc doesn't promise">
+<Sub n="7.2" title="A small cache for each thread">
 
-Now we can read the list of things `malloc` leaves out of its contract, and we've watched most of them happen. There's no time bound: a call may take a lock, split a block, walk a free list or ask the kernel for memory, and the slow case of 4.1 took microseconds. There's no promise to return memory to the OS, and the RSS in section 1 never fell. There's no bound on fragmentation, so peak RSS can exceed peak live bytes by a lot, permanently.
+Most messages are stored and freed by the same thread, so most requests don't need the shared lists. Each thread can keep a few free pieces that no other thread touches, and then it needs no lock for them. This is a **thread cache**, which glibc has had since version 2.26.
 
-The last is locality. Two allocations in a row may land anywhere, and nothing so far has asked where. That one has a trap in it, and the time bound has a second, quieter way to bite. Both are next.
+In glibc 2.41 the cache has a list for each piece size up to 1,040 bytes, and at most 7 pieces on each list. `free` puts a piece there first. When the list is full, the piece goes to the shared lists. To get it from there again, a thread <Hover tip="Putting a small piece on a fast list needs no lock in glibc 2.41. The processor has an instruction that changes one address in memory in a single step, even if several threads try it together. Larger pieces need the lock at free as well.">needs the lock</Hover>.
 
-</Sub>
+One thread can also free what another has stored. Suppose room 1 stores ten messages and a sender thread delivers them.
 
-<SectionHeading n="06" id="traps">Two more traps</SectionHeading>
-
-<Sub n="6.1" title="Allocator-induced false sharing">
-
-A CPU moves memory in **cache lines**, chunks of 64 bytes on most x86 machines and 128 bytes on Apple Silicon (chapter 02 explains why). When one core writes to a line, every other core's copy of it is thrown away, so two cores that keep writing to the same line pass it back and forth and each write waits. Two threads that write to different variables sitting in the same line pay this price without sharing anything, and that's called **false sharing**.
-
-The allocator can cause it without you noticing. `malloc` promises nothing about where blocks land, so two threads allocating small nodes at the same moment can receive neighbouring addresses inside one cache line. They share no data and still pay chapter 13's penalty, a slowdown of about 55 times at eight threads.
-
-Per-thread caches prevent most of this, because each thread carves blocks from its own span. It can still happen where two spans meet, and with allocators that have no thread caches. If you're padding a struct for concurrency, pad the allocation, not just the struct.
-
-</Sub>
-
-<Sub n="6.2" title="Realloc in a loop">
-
-`realloc` resizes a block you already have. It may extend the block in place if there's free room next to it, or it may allocate a bigger block and copy everything across, and you can't tell which from the call.
-
-Suppose you grow a buffer by a fixed 1 KB each time round a loop, up to 1 MB. In the worst case every step copies the whole buffer so far: 1 KB, 2 KB, 3 KB, up to 1,024 KB. That adds up to about 525,000 KB, half a gigabyte of copying to build a 1 MB buffer. The source looks perfectly reasonable, yet the copying grows with the square of the final size: double the target and you copy four times as much. Programmers write that as **O(n²)**, "order n squared".
-
-Grow by a constant *factor* instead and the copying collapses. Doubling from 1 KB, the copies are 1 KB, 2 KB, 4 KB and so on up to 512 KB, about 1 MB in total, one extra buffer's worth. That's what `std::vector` does when it doubles, and it's why appending to one is **amortised** O(1), a constant cost per append on average, because the occasional expensive copy is spread over the many cheap appends before it.
-
-</Sub>
-
-<SectionHeading n="07" id="cost">What allocation costs</SectionHeading>
-
-<Sub n="7.1" title="malloc by size">
-
-Here's what `malloc` followed by `free` costs at different sizes on a fast laptop, averaged over millions of pairs. Each block is freed immediately, so it comes straight back from the thread cache. These are best-case numbers, and a real workload holding thousands of live objects will do worse.
-
-<Compare
-  cols={["Size", "malloc + free", "What's happening"]}
-  rows={[
-    ["16 B", "about 8 ns", "Thread cache pop and push"],
-    ["64 B", "about 8 ns", "Same path"],
-    ["256 B", "about 8 ns", "Same path; size barely matters here"],
-    ["4 KB", "about 14 ns", "Larger class, more bookkeeping"],
-    ["64 KB", "about 70 ns", "Big-block path, more work per call"],
+<Scene
+  title="Room 1 stores ten messages, and the sender frees them"
+  itemWidth={56}
+  regions={[
+    { id: "r", label: "Room 1's cache", col: 0, row: 0 },
+    { id: "s", label: "Sender's cache", sub: "at most 7", col: 1, row: 0 },
+    { id: "use", label: "Messages in use", col: 0, row: 1 },
+    { id: "l", label: "Shared lists", sub: "for all threads", col: 1, row: 1 },
+  ]}
+  frames={[
+    { caption: "Room 1 has stored ten messages of 48 bytes. The sender delivers them one by one.",
+      items: [1,2,3,4,5,6,7,8,9,10].map((n) => ({ id: "m" + n, at: "use", label: "m" + n, tone: "accent" })), focus: ["use"] },
+    { caption: "The sender frees the first seven. They go into its own cache, and it takes no lock.",
+      change: [1,2,3,4,5,6,7].map((n) => ({ id: "m" + n, at: "s", tone: "ok" })), focus: ["s"], arrow: { from: "use", to: "s", label: "free ×7" } },
+    { caption: "The list in the cache is full. The last three go to the shared lists.",
+      change: [8,9,10].map((n) => ({ id: "m" + n, at: "l", tone: "default" })), focus: ["l"], arrow: { from: "use", to: "l", label: "free ×3" } },
+    { caption: "Room 1 gets a new message. Its cache is empty, so it takes the lock and gets piece m10. It also moves the other two pieces into its own cache.",
+      change: [{ id: "m10", at: "use", tone: "new" }, { id: "m9", at: "r", tone: "ok" }, { id: "m8", at: "r", tone: "ok" }], focus: ["r"], arrow: { from: "l", to: "r", label: "2 more" } },
+    { caption: "The seven pieces in the sender's cache stay there until the sender itself needs 48 bytes, or ends. The rooms can't use them.",
+      change: [1,2,3,4,5,6,7].map((n) => ({ id: "m" + n, tone: "dim" })), focus: ["s"] },
   ]}
 />
 
-The time is flat from 16 to 256 bytes and then climbs. Under a few hundred bytes it all goes into the mechanism from 4.1, and block size hardly matters, so shrinking your objects won't make allocation much cheaper. Skipping the mechanism would.
+The memory that waits in a cache is limited. There are 64 sizes, from 32 to 1,040 bytes, with 7 pieces of each. That is at most about 235 KB for one thread.
 
 </Sub>
 
-<Sub n="7.2" title="What you save by knowing the answer in advance">
+<Sub n="7.3" title="More than one heap">
 
-Go back to the bump allocator from 3.1. Its flaw was that it can't free anything, and for one situation that doesn't matter: a batch of objects that all die at the same moment. Then you drop the whole chunk at once. An allocator used this way is called an **arena** (or a region), the same word as in 3.4 for a different idea: memory filled from the front and thrown away in one go. It has no free list, no size classes, no thread cache and no individual `free`. A call returns the current pointer and advances it.
+A cache of 7 pieces helps a thread that has five messages at a time. A thread with 20 puts 13 of them on the shared lists in every round and has to get them from there again. All four threads change the same lists, so they still slow each other down.
 
-<Cost items={[
-  { what: "malloc + free, 16 bytes", value: "about 8 ns", source: "system libmalloc, allocate and free in a loop" },
-  { what: "Bump-pointer arena, 16 bytes", value: "about 0.2 ns", source: "preallocated arena, same loop" },
-  { what: "Difference", value: "about 40×", source: "derived from the rows above" },
-]} />
+So glibc also uses several heaps. Each one has its own lists and its own lock, and is called an **arena**. When a thread first needs memory, it gets an arena, and it stays with that arena. It takes one that belonged to a thread that has ended, or else a new one. When there are eight arenas for each core, threads have to share. The first arena <Hover tip="It grows by 132 KB at a time. The other arenas reserve addresses in blocks of 64 MB and start to use them page by page, as they need them.">grows with `brk`</Hover>, and the others get their memory with `mmap`.
 
-<Why>Where does a 40× gap come from?</Why>
+This is the time for one message in the same test, with four threads on four cores. Each range covers several runs.
 
-From generality. `malloc` doesn't know that your objects are all the same size, that you'll free them together, or that no other thread will touch them, so it has to be ready for every case. Here's what knowing is worth for a parser that builds a tree of 50,000 nodes for each document:
+| | 5 messages at a time | 20 messages at a time |
+|---|---|---|
+| One heap, no thread caches | 116 to 132 ns | 118 to 140 ns |
+| With thread caches | 6 to 7 ns | 101 to 109 ns |
+| With thread caches and arenas | 6 to 7 ns | 9 to 11 ns |
+
+Even 6 ns is more than the 4 ns from section 1, because the test has its own loop and array. Compiled with `-O2`, it took 5 ns.
+
+<DeepDive kind="detail" title="How can I run this test?" answer="glibc has settings that switch off the thread caches and limit the number of arenas.">
+
+```c
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <time.h>
+
+int threads, held;              /* messages held at the same time */
+
+void *worker(void *arg) {
+    char *message[64];
+    for (int round = 0; round < 2000000 / held; round++) {
+        for (int i = 0; i < held; i++) {
+            message[i] = malloc(40);
+            message[i][0] = 'H';
+        }
+        for (int i = 0; i < held; i++) free(message[i]);
+    }
+    return arg;
+}
+
+int main(int argc, char **argv) {
+    threads = atoi(argv[1]);
+    held = atoi(argv[2]);
+    pthread_t t[64];
+    struct timespec a, b;
+    clock_gettime(CLOCK_MONOTONIC, &a);
+    for (int i = 0; i < threads; i++)
+        pthread_create(&t[i], NULL, worker, NULL);
+    for (int i = 0; i < threads; i++) pthread_join(t[i], NULL);
+    clock_gettime(CLOCK_MONOTONIC, &b);
+    double ns = (b.tv_sec - a.tv_sec) * 1e9 + b.tv_nsec - a.tv_nsec;
+    printf("%.1f ns\n", ns / 2000000);
+}
+```
+
+In `./race 4 20`, 4 is the number of threads and 20 is how many messages each one has at a time. These commands give the three rows of the table for 20 messages:
+
+```shell
+gcc -o race race.c
+export GLIBC_TUNABLES=glibc.malloc.tcache_count=0
+MALLOC_ARENA_MAX=1 ./race 4 20      # one heap, no thread caches
+unset GLIBC_TUNABLES
+MALLOC_ARENA_MAX=1 ./race 4 20      # one heap, thread caches
+./race 4 20                         # thread caches and arenas
+```
+
+</DeepDive>
+
+A piece always belongs to the arena it was cut from. If it doesn't fit in the freeing thread's cache, `free` returns it to that arena, whichever thread calls `free`. Memory never moves from one arena to another.
+
+Suppose that each room belongs to one team. The teams travel to their matches on different days, and on the bus they have no connection. Until a team is online again, the messages for it wait in memory.
+
+<Scene
+  title="Three teams are offline, one after another"
+  itemWidth={150}
+  regions={[
+    { id: "a1", label: "Arena 1", sub: "room 1", col: 0, row: 0 },
+    { id: "a2", label: "Arena 2", sub: "room 2", col: 1, row: 0 },
+    { id: "a3", label: "Arena 3", sub: "room 3", col: 2, row: 0 },
+  ]}
+  frames={[
+    { caption: "The team of room 1 is offline. 500,000 messages of 48 bytes wait for it, which is 23 MB. They are in arena 1.",
+      items: [{ id: "x", at: "a1", label: "23 MB", sub: "messages", tone: "accent" }], focus: ["a1"] },
+    { caption: "The team is online again. Its messages are sent and freed, and the pieces go to the lists of arena 1. The memory still belongs to the server.",
+      change: [{ id: "x", sub: "free", tone: "dim" }], focus: ["a1"] },
+    { caption: "Now the team of room 2 is offline. Its thread uses arena 2 and can't use the 23 MB that is free in arena 1. So arena 2 gets another 23 MB from the kernel.",
+      add: [{ id: "y", at: "a2", label: "23 MB", sub: "messages", tone: "accent" }], focus: ["a2"] },
+    { caption: "The same happens with room 3. The server now has 69 MB, and at no time did it need more than 23.",
+      change: [{ id: "y", sub: "free", tone: "dim" }], add: [{ id: "z", at: "a3", label: "23 MB", sub: "messages", tone: "accent" }], focus: ["a3"] },
+  ]}
+/>
+
+</Sub>
+
+<SectionHeading n="08" id="malloc-path">One request in glibc, from start to end</SectionHeading>
+
+Version 7 is close to glibc 2.41. Here is the first message of a new server.
+
+<StepSequence
+  title="malloc(40) for the first time, and again"
+  actors={["server", "its cache", "its arena", "kernel"]}
+  messages={[
+    { from: 0, to: 1, label: "malloc(40)", note: "glibc adds the header and rounds up, which gives 48 bytes. This is the first request, so the thread has no cache yet." },
+    { from: 1, to: 2, label: "a new cache", note: "The cache itself needs memory, a piece of 656 bytes. glibc asks the arena for it." },
+    { from: 2, to: 3, label: "brk", note: "The arena has no memory yet, so it asks the kernel for 132 KB. When glibc writes the first header there, the first page fault follows." },
+    { from: 2, to: 1, label: "empty cache", note: "The arena cuts the cache from the start of the new memory. The cache has no free pieces so far." },
+    { from: 1, to: 2, label: "48 bytes?", note: "glibc looks in the arena's lists: the fast list for 48, the ordinary list for 48, and the lists of larger pieces. All of them are empty." },
+    { from: 2, to: 0, label: "address", note: "The arena cuts 48 bytes from the unused part and writes the header. `malloc` returns the address after it." },
+    { from: 0, to: 1, label: "free", note: "The message has been sent. The list for 48 bytes in the cache has room, so the piece goes there. No lock and no system call are needed." },
+    { from: 0, to: 1, label: "malloc(40)", note: "The next message gets the same piece from the cache. On our machine, such a pair of `malloc` and `free` takes about 4 ns." },
+  ]}
+/>
+
+At `free`, glibc tries these places from top to bottom:
+
+| Where the piece goes | Which pieces | Can it go back to the kernel? |
+|---|---|---|
+| Straight to the kernel | Requests that were served with `mmap` | At once |
+| The thread's cache | Up to 1,040 bytes, while there are fewer than 7 of that size | No |
+| A fast list | Up to 128 bytes | Only after it has been joined with others |
+| An ordinary list, joined with its neighbours | Everything else | Only if it reaches the end of the heap |
+
+The last row has one more condition. After joining a free area of 64 KB or more, glibc looks at the unused part at the end of the heap. If that has reached <Hover tip="This limit can grow too. When the limit from section 6 rises, glibc sets this one to twice the new value. After our picture of 200,000 bytes it is 392 KB.">128 KB</Hover>, glibc keeps 128 KB for the next requests and gives back the rest.
+
+<DeepDive kind="detail" title="What changed between glibc versions?" answer="The thread cache arrived in 2.26. Versions 2.41 to 2.43 changed which sizes it holds, how many, and the fast lists.">
+
+| Version | Year | Change |
+|---|---|---|
+| 2.26 | 2017 | [Thread caches](https://sourceware.org/git/?p=glibc.git;a=blob_plain;f=NEWS;hb=glibc-2.26) |
+| 2.41 | 2025 | `calloc`, which returns memory filled with zeros, also takes pieces from the thread cache |
+| 2.42 | 2025 | The cache [can hold pieces of up to 4 MB](https://sourceware.org/git/?p=glibc.git;a=blob_plain;f=NEWS;hb=glibc-2.42), if you turn this on with the setting `glibc.malloc.tcache_max` |
+| 2.43 | 2026 | Up to 16 pieces of each size in the cache instead of 7. The fast lists [are gone](https://sourceware.org/git/?p=glibc.git;a=blob_plain;f=malloc/malloc.c;hb=glibc-2.43). On Arm, `malloc` uses [huge pages of 2 MB](https://sourceware.org/git/?p=glibc.git;a=blob_plain;f=NEWS;hb=glibc-2.43) by default |
+
+`ldd --version` prints the version of your system. The rules in this chapter come from [the source of 2.41](https://sourceware.org/git/?p=glibc.git;a=blob_plain;f=malloc/malloc.c;hb=glibc-2.41).
+
+</DeepDive>
+
+<SectionHeading n="09" id="rss">Why memory stays high after free</SectionHeading>
+
+<Sub n="9.1" title="After the party">
+
+This program stores a million messages, as the server did without a connection, and then frees them all. In between, new members join at regular intervals and stay. The number after `./party` says how many messages there are between two of them. The program prints its **RSS**, the part of its memory that is in RAM.
+
+At the end it calls `malloc_trim(0)`. This function of glibc joins the pieces on the fast lists and gives whole free pages back to the kernel, also from the middle of the heap. `free` returns pages only from the end.
+
+<TryIt what="A million messages, and members who stay" lang="c" toolchain="gcc 14.2, glibc 2.41, Debian 13 arm64">
+```c
+#include <malloc.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+enum { MESSAGES = 1000000 };
+char *message[MESSAGES];
+
+void show(const char *when) {
+    char line[128];
+    FILE *f = fopen("/proc/self/status", "r");
+    while (fgets(line, sizeof line, f))
+        if (!strncmp(line, "VmRSS", 5))
+            printf("%-20s%3d MB\n", when, atoi(line + 6) / 1024);
+    fclose(f);
+}
+
+int main(int argc, char **argv) {
+    int every = atoi(argv[1]);      /* a member joins after so many */
+    memset(message, 0, sizeof message);
+    show("start");
+    for (int i = 0; i < MESSAGES; i++) {
+        message[i] = malloc(40);
+        strcpy(message[i], "Hello everyone");
+        if (i % every == every - 1)
+            strcpy(malloc(100), "a new member");   /* stays */
+    }
+    show("after the party");
+    for (int i = 0; i < MESSAGES; i++) free(message[i]);
+    show("messages freed");
+    malloc_trim(0);
+    show("after malloc_trim");
+}
+```
+<Output>
+```text
+$ gcc -o party party.c
+$ ./party 2000000        # nobody joins
+start                 8 MB
+after the party      54 MB
+messages freed       54 MB
+after malloc_trim     8 MB
+$ ./party 1000           # one member after every 1,000 messages
+start                 8 MB
+after the party      54 MB
+messages freed       54 MB
+after malloc_trim    12 MB
+```
+</Output>
+</TryIt>
+
+The 8 MB at the start is the program's list of a million addresses. The messages add a million times 48 bytes, or 46 MB.
+
+After `free`, the memory is still 54 MB in both runs. The pieces are 48 bytes long, so all but seven went to a fast list. They were never joined, and glibc returned nothing.
+
+`malloc_trim` joins them. In the first run everything goes back. In the second run, 1,000 members are still there, spread over the whole heap. Together they need 109 KB, but each of them keeps its page of 4 KB in RAM, which makes 4 MB.
+
+`malloc_trim` can't return pieces in thread caches, or the unused end of any arena except the first. We also ran the first test in a second thread, which has its own arena. There the RSS was still 54 MB after `malloc_trim`, because all of the free memory had become the unused end of that arena.
+
+<Predict
+  q="Now a member joins after every 50 messages. The members need 2 MB in total. What is the RSS after malloc_trim?"
+  options={["About 10 MB", "About 30 MB", "About 56 MB, so nothing goes back"]}
+  answer={2}
+>
+It stays at 56 MB: 8 at the start, 46 for the messages and 2 for the members.
+Fifty messages and one member take 50 × 48 + 112 = 2,512 bytes, which is less than a page. So there is at least one member on every page,
+and no page can go back. The server can use the free memory only for
+requests that fit between two members.
+</Predict>
+
+</Sub>
+
+<Sub n="9.2" title="Four reasons, and how much each one keeps">
+
+| Reason | In our server | How much |
+|---|---|---|
+| Small pieces aren't joined | A million free messages on a fast list | 46 MB. Later requests can use it, and `malloc_trim` can return it |
+| Something in use lies behind the free memory | Dan's record behind the picture | All free memory before it |
+| Something in use is on the same page | Members between messages | Usually one page for each member, sometimes two |
+| The free memory is in another arena | A room whose team was offline earlier | The most that each room ever needed |
+
+Thread caches keep some memory too, but at most 235 KB for each thread.
+
+None of this is a **memory leak**. In a leak, the program never frees memory that it no longer needs. Often it has even lost the address. The memory after our party is free. If the connection fails again next Saturday, a million new messages use the same pieces, and the RSS stays at 54 MB. With a leak, it would grow to 100 MB.
+
+Each page that goes back costs a page fault when it is needed again, about 340 ns on our machine ([chapter 04](/topics/04-virtual-memory#first-touch)). The 46 MB is nearly 12,000 pages, so taking it back costs about 4 ms. Once a week that is cheap. But glibc doesn't know how often it will happen, and a server that fills and frees 46 MB many times a second would pay the 4 ms each time.
+
+</Sub>
+
+<Sub n="9.3" title="Back to Sunday">
+
+When the connection worked again, the server sent the million messages and freed them. Their pieces went to a fast list, and no page went back to the kernel. That is why it still has 54 MB on Sunday.
+
+If the machine has enough RAM, our server can keep the memory for the next failure. If not, it can call `malloc_trim(0)` once the waiting messages have been sent. With one new member for every 1,000 messages, that brings it down to 12 MB. This works well here because the program has one thread, so all its memory is in the first arena.
+
+</Sub>
+
+<SectionHeading n="10" id="choosing">Other allocators</SectionHeading>
+
+The members caused trouble because they were mixed with the messages. Many allocators round each request up to one of a fixed set of sizes, called **size classes**, and use separate pages for each class.
+
+<Timeline end={12} unit="KB" ticks={[0, 4, 8, 12]}
+  lanes={[
+    { label: "mixed", blocks: [
+      { from: 0, to: 1.8, tone: "idle", label: "messages" }, { from: 1.8, to: 2.1, tone: "bad" }, { from: 2.1, to: 5.8, tone: "idle", label: "messages" }, { from: 5.8, to: 6.1, tone: "bad" }, { from: 6.1, to: 9.8, tone: "idle", label: "messages" }, { from: 9.8, to: 10.1, tone: "bad" }, { from: 10.1, to: 12, tone: "idle", label: "messages" },
+    ] },
+    { label: "by size", blocks: [
+      { from: 0, to: 4, tone: "c", label: "members" }, { from: 4, to: 8, tone: "idle", label: "messages" }, { from: 8, to: 12, tone: "idle", label: "messages" },
+    ] },
+  ]}
+  caption="Three pages after the messages were freed. On top, a member (the narrow blocks) is on every page, and none can go back. Below, the members share one page, and the other two can go back." />
+
+We ran the party with one member after every 50 messages again, this time with **jemalloc**, an allocator that works like this. With its normal settings, the RSS was still 63 MB right after the messages were freed. Then we set it to return unused pages at once, and the RSS fell from 63 MB to 18 MB. The program already had 14 MB at the start, so only 4 MB of the party was left. glibc stayed at 56 MB even after `malloc_trim`.
+
+This doesn't solve everything. If one message in every 50 had to be kept, those messages would keep the pages of their own class.
+
+**TCMalloc**, from Google, also uses size classes. Its cores share what doesn't fit in their caches, so room 2 can use the memory that room 1 has freed. In glibc that memory stays in room 1's arena.
+
+<DeepDive kind="detail" title="How do other allocators compare, and how can I try one?" answer="You can load one without changing the program. They differ in what shares a page, what works without a lock, and when unused pages go back.">
+
+You can try another allocator without changing the program. The loader, which starts programs, puts the library named in <Hover tip="The loader looks for malloc and free in this library first, so the program uses its versions instead of glibc's. Chapter 46 explains how.">`LD_PRELOAD`</Hover> before all others:
+
+```shell
+# the setting makes jemalloc return unused pages at once
+MALLOC_CONF=dirty_decay_ms:0 \
+  LD_PRELOAD=/path/to/libjemalloc.so.2 ./party 50
+```
+
+The table comes from the documentation of each allocator. We ran only glibc and jemalloc.
+
+| | glibc 2.41 | [jemalloc](https://jemalloc.net/jemalloc.3.html) | [TCMalloc](https://github.com/google/tcmalloc/blob/master/docs/design.md) (Google) | [mimalloc](https://github.com/microsoft/mimalloc) (Microsoft) |
+|---|---|---|---|---|
+| Sizes on one page | Mixed | One | One | One |
+| Used without a lock | 7 pieces of each size, for each thread | A cache for each thread, for sizes up to 32 KB | A cache for each core | Each thread has its own pages, usually 64 KB each |
+| Behind it | Up to 8 arenas for each core | Up to 4 arenas for each core | One set of lists that all cores share | Pages of the same thread |
+| Unused pages go back | Blocks from `mmap` at once, the rest from the end of the heap or with `malloc_trim` | Over about 10 seconds, while the program keeps using it | In the background, if the program runs a function for it | After about 1 second (version 3) |
+
+There are two projects with the name TCMalloc. The table describes Google's current one. The [older one](https://github.com/google/tcmalloc/blob/master/docs/gperftools.md) is part of gperftools.
+
+</DeepDive>
+
+<DeepDive kind="detail" title="Can a program do without malloc?" answer="For objects that all end at the same time, it can use Version 2 and free the whole block at once.">
+
+Suppose the server searches old messages and needs 1,000 small objects to build one answer. When the answer has been sent, it needs none of them. It can take one block, cut the objects from it as in Version 2, and afterwards set the position back to the start. No object needs a header, a list or its own `free`.
+
+Such a block is called a **region**, or an arena, which is a second meaning of that word. The web server nginx uses this pattern: each request has a pool of memory, and nginx frees the pool when the request ends. Many compilers do the same for each step of their work.
+
+The risk is an address that is kept too long. If some other part of the server still uses one of the objects, it later reads whatever the next request has put there.
+
+</DeepDive>
+
+<SectionHeading n="11" id="failure">Case study: three times more memory than the program asked for</SectionHeading>
+
+Cloudflare has a system called Quicksilver that distributes configuration to all of its servers. After a move to a storage library named RocksDB, it used much more memory. Dmitry Vorobev [described the search](https://blog.cloudflare.com/the-effect-of-switching-to-tcmalloc-on-rocksdb-memory-use) for the cause in February 2021.
+
+<Sub n="11.1" title="What they saw">
+
+The service used about 15 GB just after a start. Over several days it grew to about 30 GB and then stopped growing.
+
+They first looked for a leak. But the memory that the program had asked for and not yet freed was almost three times less than its RSS. So about two thirds of the memory was held by the allocator.
+
+The service used glibc. It had around 25 threads, and they counted 60 to 80 arenas.
+
+</Sub>
+
+<Sub n="11.2" title="Why the arenas kept so much">
+
+The post gives the reason that we saw with the three rooms. A thread can't use memory that is free in another arena, and pieces in use keep it from going back to the kernel.
+
+The post doesn't say how much each arena kept. This is our own estimate:
 
 <Estimate
   rows={[
-    { label: "Allocations per request", math: "parse tree nodes for one document", value: "50,000" },
-    { label: "With malloc", math: "50,000 × 8 ns", value: "400 µs" },
-    { label: "With an arena", math: "50,000 × 0.2 ns", value: "10 µs" },
-    { label: "Plus one arena reset", math: "a pointer store", value: "~0 ns" },
+    { label: "In use", math: "a third of 30 GB", value: "about 10 GB" },
+    { label: "Held by the allocator", math: "30 GB - 10 GB", value: "about 20 GB" },
+    { label: "Arenas", math: "counted by the engineers", value: "60 to 80" },
   ]}
-  result={{ label: "saved per request, before any other optimisation", value: "≈ 390 µs" }}
+  result={{ label: "free memory in each arena, on average", value: "250 to 330 MB" }}
 />
 
-Many small objects that all die together is the pattern general allocators handle worst, so request-scoped arenas turn up in parsers, compilers and web servers. A server that frees everything at the end of a request doesn't need a free list at all, and that's roughly why nginx gives each request its own memory pool.
+This assumes that all the unused memory is in the arenas, so take it only as a rough size.
 
-How do you tell which of these problems a real program has?
+Two details in the post differ from glibc 2.41. It says that a thread takes another arena when the lock of its own is held, which was the default [until glibc 2.14](https://sourceware.org/git/?p=glibc.git;a=blob_plain;f=malloc/arena.c;hb=glibc-2.14). Since 2.15, a thread waits, and then 25 threads alone wouldn't normally use 60 arenas. The post also calls `MALLOC_ARENA_MAX` a limit for each core, but it is [a limit for the whole process](https://man7.org/linux/man-pages/man3/mallopt.3.html). We don't know which version Cloudflare used.
 
 </Sub>
 
-<SectionHeading n="08" id="choosing">Choosing an allocator</SectionHeading>
+<Sub n="11.3" title="What they changed">
 
-<Sub n="8.1" title="Seeing what the allocator is doing">
+For glibc, the post suggests fewer arenas, regular calls to `malloc_trim`, or a fixed limit for `mmap`, and says that each costs speed. Cloudflare already ran other services with TCMalloc, so they tested it on a couple of machines and then deployed it. Memory use fell by a factor of 2.5.
 
-Each question the chapter raised has a tool that answers it on a running program. `perf` is Linux's profiler, and on macOS `leaks` and `heap` list the allocations a process is holding.
+We can try the settings of glibc on our chat server, and jemalloc as another allocator. This program has 25 rooms, each with its own thread and its own team. One team after another is offline, and 500,000 messages wait for it. In each room a member joins after every 1,000 messages and stays. We measured the RSS 20 seconds later, when all messages had been freed.
 
-```shell
-# Which allocator, and is it the bottleneck? (section 7)
-perf record -g ./app && perf report | grep -iE 'malloc|free|arena'
+| | RSS |
+|---|---|
+| glibc, as it is | 579 MB |
+| glibc, after `malloc_trim(0)` | 56 MB |
+| glibc with `MALLOC_ARENA_MAX=2` | 53 MB |
+| glibc with `MALLOC_ARENA_MAX=1` | 30 MB |
+| jemalloc 5.3, as it is | 423 MB |
+| jemalloc 5.3 with `background_thread:true` | 59 to 67 MB |
+| jemalloc 5.3 with `dirty_decay_ms:0` | 58 MB |
 
-# jemalloc's own statistics, if you link it (sections 3.4 and 5.1)
-MALLOC_CONF=stats_print:true ./app
+We didn't measure speed here, and we didn't test TCMalloc.
 
-# glibc: call malloc_stats() from inside the program; it prints each arena's
-# bytes from the kernel and bytes in use to stderr (sections 3.4 and 5.1)
+<DeepDive kind="detail" title="The program behind these numbers" answer="25 threads that store messages one after another, in about 40 lines of C.">
 
-# macOS: list leaked blocks when the program exits, with allocation stacks
-MallocStackLogging=1 leaks --atExit -- ./app
-heap $PID | head -40          # what a running process holds, by size and type
+```c
+#include <malloc.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
 
-# Fragmentation, roughly: RSS against the sum of live allocations (section 5.1)
+enum { ROOMS = 25, MESSAGES = 500000 };
+char *message[MESSAGES];
+pthread_mutex_t busy = PTHREAD_MUTEX_INITIALIZER;
+
+void *room(void *arg) {
+    pthread_mutex_lock(&busy);          /* one team at a time */
+    for (int i = 0; i < MESSAGES; i++) {
+        message[i] = malloc(40);
+        strcpy(message[i], "Hello everyone");
+        if (i % 1000 == 999)
+            strcpy(malloc(100), "a new member");   /* stays */
+    }
+    for (int i = 0; i < MESSAGES; i++) free(message[i]);
+    pthread_mutex_unlock(&busy);
+    pause();                            /* the thread stays alive */
+    return arg;
+}
+
+int main(int argc, char **argv) {
+    pthread_t t;
+    for (int i = 0; i < ROOMS; i++)
+        pthread_create(&t, NULL, room, NULL);
+    sleep(20);
+    if (argc > 1) malloc_trim(0);
+    malloc_stats();
+    pause();
+}
 ```
 
-The last line settles most arguments. If RSS climbs along with the bytes your program has allocated and not yet freed, that's a leak. If it sits far above them and holds steady, that's fragmentation, and no search for a missing `free` will find it.
+Start it in the background, wait until it has written its statistics, and read the RSS:
+
+```shell
+gcc -o rooms rooms.c
+./rooms 2> stats.txt &
+sleep 25
+grep VmRSS /proc/$!/status
+kill $!
+```
+
+`./rooms trim` calls `malloc_trim(0)` before it prints. For the other rows, put `MALLOC_ARENA_MAX=2` or `LD_PRELOAD=...` in front of `./rooms`, and for the last two also `MALLOC_CONF=background_thread:true` or `MALLOC_CONF=dirty_decay_ms:0`.
+
+</DeepDive>
+
+As it is, glibc keeps the 23 MB of one room in each of 25 arenas, about 575 MB. After `malloc_trim`, each of the 12,500 members still keeps its page, which makes 49 MB. The program's list of addresses adds 4 MB. So much can go back because the last piece in each arena is a member's record, so there is almost no unused end.
+
+With its normal settings, jemalloc still had 423 MB after 20 seconds. It looks at the clock only while the program is using it, and our rooms were idle after their turn. With `background_thread`, it starts threads of its own that return the unused pages.
+
+<Decision
+  q="The RSS of your server is far above what it has in use. What do you change?"
+  options={[
+    { name: "Fewer arenas", how: "Start the server with MALLOC_ARENA_MAX=2.", good: ["No change to the program", "More threads share the same free memory"], bad: ["Threads wait for each other's lock more often", "A member can still keep a page"] },
+    { name: "Call malloc_trim", how: "Let the server call it after a busy time.", good: ["Reaches the free areas in every arena", "You choose the moment"], bad: ["Leaves thread caches and the unused end of later arenas", "It holds the lock of each arena while it works"] },
+    { name: "Another allocator", how: "Load jemalloc, TCMalloc or mimalloc in place of glibc's.", good: ["Pieces of one size share pages", "Settings for when memory goes back"], bad: ["One more library to update and to learn", "Uses more memory with some programs"] },
+  ]}
+>
+First compare the RSS with what is in use, as in section 12. If most of the memory is free, and the RSS stops growing and fits on the machine, you can leave it.
+
+If it doesn't fit, count the arenas. With many arenas, limit them first. With one or two, call `malloc_trim` after the busy time. If neither returns enough, try another allocator. Measure the speed before and after. In section 7, sharing one arena made a message take about 100 ns where it had taken about 10.
+</Decision>
 
 </Sub>
 
-<Sub n="8.2" title="The three options">
+<SectionHeading n="12" id="operating">Looking at a real machine</SectionHeading>
 
-When the profile does point at the allocator, there are three ways out, and they cost different things.
+<Figure caption="Start at the top. The text after the figure goes through the right side with our chat server. If that memory is steady and fits on the machine, you can leave it. If the last step doesn't return enough, try another allocator.">
+<Tree nodeWidth={134} root={{ label: "RSS is high", sub: "how much is in use?", accent: true, children: [
+  { label: "nearly all of it", children: [{ label: "it keeps growing", children: [{ label: "look for a leak" }] }, { label: "it is steady", children: [{ label: "it is needed" }] }] },
+  { label: "a small part", children: [{ label: "many arenas", children: [{ label: "limit them" }] }, { label: "one or two arenas", children: [{ label: "call malloc_trim" }] }] },
+] }} />
+</Figure>
 
-<Approach
-  n="1"
-  name="The system allocator"
-  breaks="Multi-threaded allocation-heavy workloads, where glibc's arena handling can fall measurably behind."
-  bestFor="Almost everything. Change only when a profile names malloc."
->
-Modern system allocators are good, and under a few hundred bytes the cost is single-digit nanoseconds (7.1).
-</Approach>
+**How much is in use?** The allocator knows this, so you have to ask it <Hover tip="A server can also report these numbers all the time. mallinfo2() returns them in the fields arena and uordblks. Blocks from mmap are counted separately, in hblkhd. Pieces in thread caches count as in use.">from inside the program</Hover>. `malloc_stats()` prints a part for each arena and then the total. Our server with 25 rooms calls it after the last room, and we send the output to a file:
 
-<Approach
-  n="2"
-  name="jemalloc or mimalloc"
-  breaks="One more dependency, and different fragmentation behaviour that you'll have to learn."
-  bestFor="Long-running, heavily threaded services. A drop-in LD_PRELOAD makes it an afternoon experiment."
->
-Better arena management, better fragmentation behaviour over long uptimes, and far better introspection. `LD_PRELOAD` makes the program loader pick your library's `malloc` before the system's (chapter 46). Some server workloads see a double-digit percentage win from the swap alone.
-</Approach>
+```text
+$ ./rooms 2> stats.txt &
+$ sleep 25
+$ grep VmRSS /proc/$!/status
+VmRSS:	  592920 kB
+$ tail -n 5 stats.txt | head -n 3
+Total (incl. mmap):
+system bytes     =  601632768
+in use bytes     =    1489056
+$ grep -c '^Arena' stats.txt
+26
+```
 
-<Approach
-  n="3"
-  name="An arena, scoped to a request"
-  breaks="You must be certain nothing outlives the arena. A single escaping pointer is a use-after-free: using memory after it has been given back."
-  bestFor="Parsers, compilers, request handlers: anywhere a batch of objects all die together."
->
-The 40× from 7.2. Allocation becomes a pointer bump and deallocation becomes resetting one offset.
-</Approach>
+`system bytes` is what glibc has got from the kernel, 574 MB, close to the RSS of 579 MB. `in use bytes` is what the program hasn't freed, 1.4 MB. So more than 99% of the memory is free inside glibc, and this isn't a leak.
 
-<Why>Does swapping the allocator ever help?</Why>
+**How many arenas are there?** The last command counts 26. One is the first arena, which our rooms don't use. The other 25 have about 23 MB each. The memory is high because every room has kept what it needed while its team was offline.
 
-Sometimes it's the whole fix. Mozilla adopted jemalloc for Firefox largely to fight fragmentation in a long-running browser process, where RSS climbing over hours was what users complained about, not allocation speed.
+**How far can it grow?** If the club opens more rooms, there can be up to 4 × 8 = 32 arenas on this machine with four cores, and 32 × 23 MB is 736 MB. That is a guess, because a team can get more messages than in our test, and two teams that share an arena can be offline together.
 
-And sometimes the answer is to stop using a general allocator. Many compilers put syntax-tree nodes in per-phase arenas and free each phase wholesale, so no individual node is ever freed. If your objects share a death date, a general allocator is solving a problem you don't have.
+With a memory limit of 1 GB, we could leave the server as it is. With a limit of 512 MB, the kernel would end it before the last team is online again ([chapter 04](/topics/04-virtual-memory#out-of-memory)). There are many arenas, so we would set `MALLOC_ARENA_MAX=2`, and the same program would need 53 MB. With one or two arenas we would call `malloc_trim` instead.
 
-</Sub>
+The number of cores is that of the machine. In a container with a CPU limit of 2 on a machine with 64 cores, glibc still allows 512 arenas.
 
-<Sub n="8.3" title="Symptom, cause, fix">
+**Is it a leak after all?** Send the same amount of traffic twice. After our first party, the RSS was 54 MB. If it is about the same after the second, the allocator has used its free memory again. If `in use bytes` grows each time, look for the leak with a tool that records allocations, such as `heaptrack` or Valgrind. If only the RSS grows, the allocator can't use its free memory again, for one of the four reasons in section 9.
 
-| Symptom | Likely cause | Fix |
+<DeepDive kind="detail" title="What else can go wrong?" answer="malloc_trim returns little, or the program spends a lot of time in the allocator.">
+
+If the allocator is slow, `perf record -g` and `perf report` show `malloc` and `_int_free` near the top. These signs help to find the reason, and `strace -c -f` counts the system calls:
+
+| What you see | Likely cause | What to do |
 |---|---|---|
-| RSS climbs in a burst and never recovers | Fragmentation: survivors pin pages | Arena for the burst, `malloc_trim`, or a restart |
-| RSS higher than expected on a many-threaded service | Memory stranded in thread caches or arenas | `MALLOC_ARENA_MAX`, or try jemalloc |
-| Profile shows time in `malloc` and `free` in a hot loop | General allocation for objects with a shared lifetime | A request-scoped arena |
-| Loop over big buffers spends its time in the kernel | Allocations past the `mmap` threshold | Reuse one buffer |
-| Two threads slower than one with no shared data | Allocator-induced false sharing | Pad the allocation to a cache line |
-| Buffer growth gets slower as it grows | `realloc` by a fixed increment | Grow by a constant factor |
+| `malloc_trim` returns little | Something in use on most pages, or free memory at the end of a later arena | An allocator with size classes, or fewer arenas |
+| Many `mmap` and `munmap` calls of the same size | Blocks above 32 MB, or a fixed limit | Keep one buffer, or remove the fixed limit |
+| Threads wait for a lock inside `malloc` | Threads share an arena, and their caches are too small | More arenas, or larger caches with `glibc.malloc.tcache_count` |
 
-</Sub>
+</DeepDive>
 
-<SectionHeading n="09" id="summary">Summary</SectionHeading>
+<SectionHeading n="13" id="summary">Summary</SectionHeading>
 
-1. **Freeing doesn't shrink a process.** The program in section 1 freed all 500,000 nodes and still held about 496 MB, because the allocator keeps what it frees.
-2. **The allocator sits between a program that wants 40 bytes and a kernel that sells pages**, built up from a bump pointer, free lists, size classes and per-thread caches.
-3. **Free on the thread that allocated.** Cross-thread frees are the slow path in most allocators and strand memory in the wrong cache.
-4. **One live object pins a page.** Compare RSS with live bytes before you call anything a leak.
-5. **Big blocks and growing buffers have their own costs**: syscalls and page faults past the mmap threshold, and O(n²) copying when you grow by a fixed step.
-6. **An arena was about forty times faster than `malloc`** for 16-byte objects that die together, about 0.2 ns against 8 ns.
-7. **Change the allocator only when a profile names it.**
+1. An allocator gets large blocks from the kernel and cuts them into pieces, because a page and two system calls for each message would cost far too much.
+2. Each piece has a header with its size. Freed pieces go on lists by size, and neighbours are joined so that larger requests fit again.
+3. If no free piece fits, glibc gets requests of 128 KB or more directly from the kernel. The limit rises when the program frees such a block.
+4. Each thread has a small cache that needs no lock. Behind the caches there are several arenas, and memory never moves between them.
+5. Memory stays high after `free` because pieces aren't joined yet, because something in use is on the same page or behind them, or because they are in another arena.
+6. Compare the RSS with what the allocator says is in use. If the second is much smaller, most of the memory is free inside the allocator, and that part isn't a leak.
+7. Allocators with size classes keep different sizes on different pages, so a few long-lived objects keep fewer pages.
 
-<SectionHeading n="10" id="build">Build this</SectionHeading>
+<SectionHeading n="14" id="build">Build this</SectionHeading>
 
-**Write an arena, then find where it stops winning.**
+**Write the allocator from this chapter.** You need Linux, C and about 150 lines.
 
-- Fifty lines: a `char*` cursor over a large block, with alignment rounding and a `reset()`. Alignment is the part people get wrong, so round the cursor up before you hand it out, not the size afterwards.
-- Benchmark it against `malloc` for 16, 64, 256 and 4,096 byte objects. Write one byte into every object, or the compiler may delete the loop. The ratio should shrink as objects get bigger, since the arena does about the same work at every size and there's less for it to beat.
-- Then keep 100,000 objects **live** instead of freeing each at once, and measure `malloc` again. Its thread cache stops being a free win and the gap widens.
-- Finally, measure peak RSS for both. The arena probably uses more memory, because it never reuses a freed slot and its high-water mark is the sum of everything you ever allocated.
+1. Get 1 MB with `mmap` and write Version 2. Print the addresses for 40, 100 and 40 bytes. They should be 48 and 112 bytes apart.
+2. Leave the first 8 bytes of the block empty, so that the addresses are multiples of 16. Add the header and one free list. Free the first message and ask for 40 bytes again. You should get the same address.
+3. Add cutting and joining. Mark the first piece as if the one before it were in use. When a freed piece touches the unused part, make it part of that. Repeat the example with "hi", "ok", "bye" and Cem, and print all pieces after each step. Cem should be at byte 160, counted from the first header, with 32 free bytes after that piece.
+4. Write a loop that asks for random sizes and frees random pieces, a million times. Fill each piece with one value, and look at the values before you free it. If a value has changed, two pieces overlap. At the end free everything. The unused part should be 1,048,560 bytes again, which is 1 MB less 16 bytes.
+5. Store 5,000 messages with a member after each one, and free the messages. Measure how long `malloc(100)` takes now. Then add lists by size and measure again. In our version the time fell from more than 7 µs to less than 0.1 µs.
 
-<SectionHeading n="11" id="interview">Interview questions</SectionHeading>
+Then run the `party` program from section 9 with 1000, 100, 70 and 50. Work out for each one how many pages have a member on them, and compare that with the RSS after `malloc_trim`.
 
-<QA level="beginner" q="Your service freed a lot of memory and RSS didn't drop. Is that a leak?">
-Probably not. Allocators keep freed memory in their own pools for reuse instead of returning it, and a page can only go back to the OS when every object on it is free. One live object pins a whole page.
+<SectionHeading n="15" id="interview">Interview questions</SectionHeading>
 
-So a burst that scatters allocations across many pages can leave RSS high for good with a small live set. Compare RSS with the sum of live allocations: a large, stable gap is fragmentation, and a leak would keep growing.
+<QA level="beginner" q="Your service freed a lot of memory and its RSS didn't drop. Is that a leak?">
+Probably not. `free` gives a piece back to the allocator, which keeps it for the
+next request. The kernel can take back only whole pages, so one object in use
+keeps its page.
+
+Compare the RSS with what the allocator says is in use. If the RSS is much larger
+and stays the same with repeated traffic, the allocator is holding free memory. In
+a leak, the amount in use keeps growing.
 </QA>
 
 <QA level="intermediate" q="Why do allocators use per-thread caches?">
-To avoid a lock on every allocation. With one global free list every allocation contends, and chapter 13 measures what that costs. With a per-thread cache the fast path is a list pop with no atomics, and shared structures are touched only on refill or overflow.
+So that most requests need no lock. In this chapter's test, four threads that
+shared one set of lists needed about 130 ns for each message. With thread caches it was
+about 7 ns, as long as each thread had only five messages at a time.
 
-The cost is that memory freed on one thread sits in that thread's cache and isn't available elsewhere until a flush, so allocate and free on the same thread where you can.
+The cost is that free pieces in one thread's cache can't be used by the others.
+glibc 2.41 limits this to 7 pieces of each size, at most about 235 KB for a thread.
 </QA>
 
-<QA level="intermediate" q="When is an arena the right choice, and what's the risk?">
-When a batch of objects share a lifetime: parse trees, per-request state, a compiler phase. Allocation becomes a pointer bump, about 0.2 ns against about 8 ns for `malloc`, roughly forty times faster, and deallocation is resetting one offset.
+<QA level="intermediate" q="A service uses 300 MB on a laptop with 4 cores and 2 GB on a server with 64 cores, with the same traffic. Why?">
+One likely cause is the number of arenas. glibc allows eight for each core, so 32
+on the laptop and 512 on the server. If the service also starts one thread for each
+core, there are more arenas in use, and each keeps the most it ever needed. A CPU
+limit on the container doesn't change this number.
 
-The risk is a pointer escaping the arena's lifetime. There's no per-object free, so nothing catches it, and you get a use-after-free that reproduces rarely.
+Count the arenas with `malloc_stats()`, set `MALLOC_ARENA_MAX`, and measure again.
 </QA>
 
-<QA level="deep" q="Why does allocation cost jump at large sizes?">
-Past a threshold (128 KB in glibc by default) allocators bypass their heap and call `mmap` directly, so you pay a syscall on allocation and `munmap` on free, plus a minor page fault on the first write to each fresh page, about 686 ns (chapter 04).
+<QA level="intermediate" q="When would you use a region instead of malloc, and what is the risk?">
+When many objects end at the same time, such as everything that belongs to one
+request. Allocation only moves a position forward, and the whole block is freed
+at once.
 
-On a fast laptop that's about 8 ns for `malloc` plus `free` at 256 bytes and about 70 ns at 64 KB. A loop that keeps allocating and freeing fresh large buffers can spend most of its time in the kernel, so reuse one buffer.
+The risk is an address that is still used after that. It then points to data of
+the next request, and nothing reports the mistake.
 </QA>
 
-<QA level="deep" q="Two threads allocate small objects and performance is worse than one. Neither shares data.">
-Likely false sharing introduced by the allocator. If both threads receive addresses in the same cache line, their independent writes invalidate each other's copy: chapter 13's 55× with no shared data and no lock.
+<QA level="deep" q="Why can allocating 200,000 bytes in a loop be slow, and why does it often get faster by itself?">
+If no free piece fits, glibc sends requests of 128 KB or more to `mmap`. Each one
+then costs two system calls and a page fault for every 4 KB, about 17 µs in this
+chapter's measurement.
 
-Per-thread caches usually prevent it, but it still happens near span boundaries and with allocators that lack them. Pad the allocation to a cache line, not just the struct.
+When the first block is freed, glibc raises the limit to its size. The next ones
+come from the heap and use the same memory, which took about 0.2 µs. If you set
+the limit yourself with `mallopt` or an environment variable, it no longer changes.
 </QA>
 
-<SectionHeading n="12" id="resources">Go deeper</SectionHeading>
+<QA level="deep" q="Two threads write only to their own small objects, and they are slower together than alone. How can the allocator cause that?">
+Two small pieces can be in the same cache line, the 64 or 128 bytes that cores
+exchange as a unit. Each write by one core then removes the line from the other
+core's cache. This is false sharing ([chapter 02](/topics/02-memory-hierarchy)).
+
+With an arena for each thread it is less common, but it happens when one thread
+allocates objects in a row and gives them to different threads. Ask for memory
+aligned to the cache line, with `aligned_alloc`, and round the size up to it.
+</QA>
+
+<SectionHeading n="16" id="resources">Go deeper</SectionHeading>
 
 <Quiz>
-  <Q q="Roughly what does a small malloc+free pair cost?">
-    Single-digit nanoseconds on a warm thread cache: about 8 ns at 16 bytes on
-    a fast laptop. Under a few hundred bytes the size barely matters.
+  <Q q="How large is the piece that glibc cuts for malloc(50)?">
+    64 bytes. The header adds 8, which makes 58, and the next multiple of 16 is 64.
   </Q>
-  <Q q="Why can't the allocator return a mostly-free page to the OS?">
-    Because one live object anywhere on it pins the whole page. Pages are the
-    unit of return, objects are not.
+  <Q q="Why does malloc_trim sometimes return almost nothing, although most of the heap is free?">
+    Because there is something in use on most pages, and the kernel takes back
+    whole pages only. In glibc 2.41 it also leaves the unused end of every arena
+    except the first.
   </Q>
-  <Q q="Growing a buffer by a fixed 1 KB each time. What's the complexity?">
-    O(n²) in bytes copied. Grow by a constant factor instead. That's what makes
-    vector's push_back amortised O(1).
+  <Q q="A thread frees 20 pieces of 48 bytes in glibc 2.41. Where do they go?">
+    Seven go into the cache of this thread, if it was empty. The other thirteen go
+    to the fast lists of the arenas they were cut from.
   </Q>
-  <Q q="When does a bump allocator beat malloc by 40x?">
-    When every object dies at the same time, so you never free individually.
-    Allocation collapses to a pointer increment.
+  <Q q="Why does the third picture in section 6 need no system call?">
+    The limit rose when the first picture was freed, so the second one came from
+    the heap. Its free piece was still there, and the third picture fits in it.
   </Q>
 </Quiz>
 
 <CardGrid>
   <WildCard name="Operating Systems: Three Easy Pieces, chapters 14 and 17">
-    The memory API and free-space management, which build free lists, splitting
-    and coalescing one step at a time. Free online at ostep.org.
+    The memory functions of C, and free-space management with splitting and
+    joining. Free at ostep.org.
+  </WildCard>
+  <WildCard name="glibc: malloc/malloc.c">
+    The long comments at the top explain the headers, the lists and the limits
+    from this chapter. Read the version that your system uses.
   </WildCard>
   <WildCard name="jemalloc: Jason Evans' original paper">
-    Why per-thread arenas and size classes are shaped the way they are, from
-    the person who built the allocator most servers end up using.
+    "A Scalable Concurrent malloc(3) Implementation for FreeBSD", from 2006. It
+    explains why arenas and size classes were chosen. Meta wrote in March 2026 that
+    it is putting new work into the project.
   </WildCard>
   <WildCard name="mimalloc: Microsoft Research">
-    A newer design with free-list sharding and unusually readable source. Good
-    to read precisely because it's small enough to finish.
+    A technical report on giving every page its own free lists. The source is
+    short enough to read in full.
   </WildCard>
   <WildCard name="Ryan Fleury: Untangling Lifetimes, The Arena Allocator">
-    The clearest modern argument for arenas, framed around object lifetimes
-    instead of around speed.
+    How to write programs around regions, so that few objects need their own free.
   </WildCard>
-  <WildCard name="MALLOC_CONF=stats_print:true">
-    jemalloc's built-in statistics. Fragmentation stops being a guess the
-    moment you can see the bin histogram.
+  <WildCard name="Redis: Memory optimization">
+    The section on memory allocation tells operators why a server that deletes 2 GB of
+    5 GB still uses about 5 GB, and how to plan for it.
   </WildCard>
 </CardGrid>
 
-<SectionHeading n="13" id="related">Related chapters</SectionHeading>
+<SectionHeading n="17" id="related">Related chapters</SectionHeading>
 
 <CardGrid>
   <WildCard name="Virtual Memory & Page Tables">
-    Where the allocator's pages come from, lazy allocation, and the 686 ns first
-    touch behind every fresh `mmap`. [Chapter 04](/topics/04-virtual-memory).
-  </WildCard>
-  <WildCard name="Memory Hierarchy & Cache Coherence">
-    Why locality matters more than allocation cost, and the cache lines behind
-    allocator-induced false sharing. [Chapter 02](/topics/02-memory-hierarchy).
+    Where the pages come from, what a page fault costs, and what happens when the
+    RAM is full. [Chapter 04](/topics/04-virtual-memory).
   </WildCard>
   <WildCard name="Syscalls, Interrupts & the Kernel Boundary">
-    The per-call cost that makes asking the kernel for every object absurd.
+    What a system call costs, and why a signal handler must not call `malloc`.
     [Chapter 07](/topics/07-syscalls-kernel-boundary).
   </WildCard>
+  <WildCard name="Memory Hierarchy & Cache Coherence">
+    Cache lines, and why it matters where an object is placed.
+    [Chapter 02](/topics/02-memory-hierarchy).
+  </WildCard>
+  <WildCard name="Containers from Scratch">
+    Memory limits, and what is counted against them.
+    [Chapter 11](/topics/11-containers).
+  </WildCard>
   <WildCard name="Locking Primitives, End to End">
-    What a contended global free list would cost, and the 55× false-sharing
-    penalty. [Chapter 13](/topics/13-locks).
+    How locks work and what waiting for one costs. [Chapter 13](/topics/13-locks).
   </WildCard>
 </CardGrid>

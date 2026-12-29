@@ -118,10 +118,10 @@ export const ROUTES: Route[] = [
             { id: "fork-cow", label: "§08 fork and copy-on-write" },
           ] },
           { slug: "05-allocators", parts: [
-            { id: "why-an-allocator", label: "§02 Why an allocator" },
-            { id: "malloc-path", label: "§04 One malloc call" },
-            { id: "rss", label: "§05 Why RSS never comes down" },
-            { id: "choosing", label: "§08 Choosing an allocator" },
+            { id: "why-an-allocator", label: "§01 Ask the kernel every time" },
+            { id: "malloc-path", label: "§08 One request in glibc" },
+            { id: "rss", label: "§09 Why memory stays high after free" },
+            { id: "choosing", label: "§10 Other allocators" },
           ] },
         ],
         body: [
@@ -130,9 +130,9 @@ export const ROUTES: Route[] = [
         ],
         checkpoint: [
           "Allocate 4 GB in a small program without touching it, and watch RSS in `top`. Then touch every page and watch again. Explain the difference in one sentence.",
-          "A Python service frees a big list but its RSS stays at 3 GB. Give two explanations from [chapter 5 §05](/topics/05-allocators#rss) and say how you'd tell which one it is.",
+          "A Python service frees a big list but its RSS stays at 3 GB. Give two explanations from [chapter 5 §09](/topics/05-allocators#rss) and say how you'd tell which one it is.",
         ],
-        skip: "Chapter 4 §10 (huge pages and Redis) unless you run databases or JVMs with big heaps. Chapter 5 §03, the build-your-own-allocator walk, is fun but optional.",
+        skip: "Chapter 4 §10 (huge pages and Redis) unless you run databases or JVMs with big heaps. The parts of chapter 5 listed here build on its §02 to §07, so read those too if a term is new.",
       },
       {
         node: "Disk & network",
