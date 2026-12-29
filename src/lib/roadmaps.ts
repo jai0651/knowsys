@@ -141,11 +141,12 @@ export const ROUTES: Route[] = [
         goal: "Write a file so a crash can't corrupt it, and say where on its way in a packet can be dropped.",
         read: [
           { slug: "08-filesystems", parts: [
-            { id: "name-to-blocks", label: "§01 From a name to blocks" },
-            { id: "page-cache", label: "§02 The page cache" },
-            { id: "writes", label: "§03 Writing through memory" },
-            { id: "safe-replace", label: "§04 Replacing a file safely" },
-            { id: "failure", label: "§06 When the layers fail" },
+            { id: "name-to-blocks", label: "§03 Inodes and directories" },
+            { id: "page-cache", label: "§04 The page cache" },
+            { id: "writes", label: "§05 Writing to memory first" },
+            { id: "fsync", label: "§06 Waiting for the disk" },
+            { id: "safe-replace", label: "§08 Replacing a file in one step" },
+            { id: "failure", label: "§09 Case study: a failed fsync" },
           ] },
           { slug: "10-linux-networking", parts: [
             { id: "stream-and-datagrams", label: "§01 What read() hands you" },
@@ -161,7 +162,7 @@ export const ROUTES: Route[] = [
           "This is probably the longest stage. Chapter 10 is 40 minutes of dense reading, so give it two sittings, maybe three.",
         ],
         checkpoint: [
-          "Write down, in order, the calls that replace a config file so that a power cut at any moment leaves either the old file or the new one, never half of each. Check your list against [chapter 8 §04](/topics/08-filesystems#safe-replace). Most people forget the last step.",
+          "Write down, in order, the calls that replace a config file so that a power cut at any moment leaves either the old file or the new one, never half of each. Check your list against [chapter 8 §08](/topics/08-filesystems#safe-replace). Most people forget the last step.",
           "Name three places between the network card and your `recv()` where a packet can be dropped, and one counter you'd look at for each.",
         ],
         skip: "Chapter 9 (block devices and SSDs) entirely for now; it's worth it once you run databases. Chapter 10 §06 and §08 (multi-core scaling, kernel bypass) unless you're working on a proxy or load balancer.",
