@@ -212,9 +212,10 @@ export const ROUTES: Route[] = [
           ] },
           { slug: "03-memory-model-atomics", parts: [
             { id: "lose-increments", label: "§01 Two threads, one counter" },
-            { id: "reordering", label: "§02 Reordering" },
-            { id: "publication", label: "§03 Publishing with a flag" },
-            { id: "x86-vs-arm", label: "§06 Why x86 hides the bug" },
+            { id: "publication", label: "§03 Handing over a message" },
+            { id: "reordering", label: "§04 Reordering in the core" },
+            { id: "model", label: "§05 Release and acquire" },
+            { id: "x86-vs-arm", label: "§07 x86 and Arm" },
           ] },
         ],
         body: [
@@ -224,7 +225,7 @@ export const ROUTES: Route[] = [
           "Run two threads that each increment a shared integer a million times. Get a wrong answer, then fix it with a mutex and again with an atomic, and time both.",
           "Explain in a paragraph why setting a `ready` flag after writing data can still let another thread see the flag before the data, and what one keyword or ordering fixes it.",
         ],
-        skip: "Chapter 3 §04–§05 (the formal orderings and what they compile to). Come back when you write lock-free code, not before.",
+        skip: "Chapter 3 §7.2 and §08 (which instructions the compiler writes, and what they cost). Come back when you write lock-free code.",
         extra: [{ href: "/labs/lock-lab", label: "Lab: Lock Lab" }],
       },
       {
