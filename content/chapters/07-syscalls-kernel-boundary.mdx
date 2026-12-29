@@ -1,698 +1,1122 @@
 ---
 title: Syscalls, Interrupts & the Kernel Boundary
-dek: "In January 2018 a security patch made some programs slower without touching their code. Follow one line of output, `buy milk`, through the narrow door between your program and the kernel to see why: what a call costs even when it does no work, which calls never use the door, and how fast programs make fewer trips."
-readingTime: "~25 min"
+dek: "A web shop writes one line to a log file for every order. We'll follow that line from the program to the kernel, and design the boundary between the two: who may touch the disk, how a program asks for something, and how the kernel gets a program's attention."
+readingTime: "~30 min"
 level: "Beginner"
-versions: "macOS and Linux; Linux io_uring, vDSO and glibc behaviour described where it differs"
-prereqs: "a terminal; CPU basics and virtual memory help"
-updated: "2026-12-04"
+versions: "Linux 6.12. Output is from an ARM64 virtual machine, and x86-64 is described where it differs"
+prereqs: "chapter 06 (processes, registers, the timer interrupt), and you can read a little Python or C"
+updated: "2026-12-29"
 ---
 
-In early January 2018 the Meltdown and Spectre flaws went public, and Linux 4.15, released at the end of that month, shipped with a new defence against Meltdown. People who installed it noticed something odd. Some of their programs got slower, though nothing in the programs had changed, and by how much depended on the workload and the processor. The slowdown showed up in the ones that talk to the kernel a lot: databases, busy network servers, anything that makes huge numbers of small requests.
+You run a small web shop on one Linux machine. For every order, the shop program adds a line such as `order 1042 paid` to a file called `shop.log`. A database runs on the same machine and keeps your customers' payment details on the same disk. You have a terminal open to watch the shop, and you press Ctrl-C there when you want to stop it.
 
-That's a strange place for a security fix to hurt. It means there's a cost hiding in every request a program makes to the kernel, and the patch had made that cost bigger. To see where it comes from, we'll follow one request all the way through. Your program has a line to record, `buy milk`, and it calls `write()` to add it to a log file. It's one line of code, and it returns almost at once. A busy service does it hundreds of thousands of times a second.
+The shop, the database and the terminal all need the same disk, the same network card and the same memory. The shop must be able to add to its log. It must not be able to read the payment details or damage them, even if it has a bug or an attacker has taken it over.
 
-Your program can't touch a disk, though. Processors won't let ordinary program code reach disks, network cards or the memory of other programs. The code that is allowed to is the **kernel**, the core of the operating system, which runs with powers your program doesn't have. So when you call `write()`, the request travels to the kernel, the kernel decides whether to honour it, does the writing, and reports back. We'll time that trip first, then look at what happens on it, which calls manage to skip it, and how programs make it less often. After that comes the other direction, where the kernel interrupts you.
+The kernel controls the hardware and decides what each program may do with it. In this chapter we'll design the boundary between a program and the kernel. We'll start with no boundary at all, see what goes wrong for the shop, and fix one problem at a time until we reach what Linux does. At the end we'll use it to explain a real flaw from 2024, in which one log line, written at the wrong moment, could give an attacker full control of a server.
 
-<SectionHeading n="01" id="feel-it">Timing a million small writes</SectionHeading>
+<SectionHeading n="01" id="direct">Version 1: every program drives the disk</SectionHeading>
 
-<Sub n="1.1" title="A million tiny trips against a few big ones">
+A disk can be seen as a long row of numbered blocks, often 4,096 bytes each. You give it a block number and some data, and it stores the data there. In the simplest design, every program sends such commands to the disk itself. <Hover tip="Personal computers running MS-DOS in the 1980s worked much like this. A program could use the operating system's file functions, or send commands to the disk controller itself, and nothing stopped it.">Early personal computers</Hover> worked this way.
 
-Here's the smallest experiment that shows the whole chapter. It sends about a megabyte to a place that throws everything away, once as a million separate one-byte calls and once as 245 calls of 4 KB (4,096 bytes) each.
+The shop keeps its log in blocks 0 and 1 and wants to continue in block 2, which is free. The database has its payment details in blocks 3 and 4. Now the shop has a small bug and calculates a block number that is one too high.
 
-A few pieces of the script need introducing. When a program opens a file, the kernel hands back a **file descriptor**, a small number the program passes to every later call to say which file it means. `os.open` returns one here, and `os.write(fd, data)` is Python's thin wrapper around the kernel's `write` call. The file being opened is `/dev/null`, a special file that accepts any bytes you write to it and discards them. With it, no disk is involved, so all the time the script spends belongs to the calls. `time.perf_counter()` reads a stopwatch in seconds, and the script reads it before and after each loop.
+<Figure caption="The shop wrote to block 3 and replaced part of the payment details with log lines. The disk has no way to know which program a block belongs to.">
+<Cells cellWidth={96} rows={[
+  { label: "before", cells: ["shop.log", "shop.log", "free", "payments", "payments", "free"], cursor: 2, cursorLabel: "should write here" },
+  { label: "after", cells: ["shop.log", "shop.log", "free", "log lines", "payments", "free"], cursor: 3, cursorLabel: "wrote here" },
+]} />
+</Figure>
 
-Save it as `cross.py` and run it with `python3 cross.py`. Any Mac or Linux machine will do.
+The shop can also read any block it likes. If an attacker takes over the shop, the attacker can read blocks 3 and 4 and has the payment details.
 
-<TryIt what="Write the same 1,000,000 bytes to /dev/null two ways" lang="python" toolchain="Python 3.14">
-```python
-import os, time
-fd = os.open("/dev/null", os.O_WRONLY)    # a file that throws away what you write
-n = 1_000_000
+A library of careful disk functions would prevent some mistakes, but a program can skip the library and send its own command to the disk. The rule has to be enforced by something a program can't avoid, so we need help from the processor.
 
-t = time.perf_counter()
-for _ in range(n):
-    os.write(fd, b"x")                    # one byte per call
-a = time.perf_counter() - t
+<SectionHeading n="02" id="boundary">Version 2: two modes</SectionHeading>
 
-block = b"x" * 4096
-t = time.perf_counter()
-for _ in range(n // 4096 + 1):
-    os.write(fd, block)                   # 4 KB per call
-b = time.perf_counter() - t
+<Sub n="2.1" title="What each mode may do">
 
-print(f"1,000,000 writes of 1 byte : {a*1000:7.1f} ms")
-print(f"      245 writes of 4 KB   : {b*1000:7.1f} ms")
+Processors have a setting in each core that says how much the running code is allowed to do. Linux uses two values of it:
+
+- In **kernel mode**, code may control the hardware. The kernel runs in this mode.
+- In **user mode**, instructions that control the hardware are forbidden. All ordinary programs run in this mode.
+
+The kernel switches the core to user mode just before it starts or continues a program. The shop can't change this setting itself, because the instruction for that is forbidden too.
+
+Memory needs the same protection. A program gives commands to a disk or a network card by writing to certain memory addresses that belong to the device. In [chapter 06](/topics/06-processes-scheduling#context-switch) we saw that each process has its own map of memory, the page table. The kernel leaves the addresses of devices out of the shop's map, and it leaves out the database's memory too. The kernel's own memory is usually in the map, but marked so that only code in kernel mode can use it. Changing the map is allowed only in kernel mode.
+
+<Figure caption="What the shop can do by itself in user mode, and what is left to the kernel.">
+<Tree nodeWidth={138} root={{ label: "the shop", sub: "in user mode", accent: true, children: [
+  { label: "allowed", children: [
+    { label: "compute" },
+    { label: "its own memory" },
+  ] },
+  { label: "forbidden", children: [
+    { label: "disk, network", dim: true },
+    { label: "other memory", sub: "database, kernel", dim: true },
+    { label: "change the mode", dim: true },
+  ] },
+] }} />
+</Figure>
+
+</Sub>
+
+<Sub n="2.2" title="Trying something forbidden">
+
+You can watch the processor refuse. This program tries to read a register that holds the kernel's own settings.
+
+<TryIt what="Use an instruction that only the kernel may use" lang="c" toolchain="gcc 14.2, Linux 6.12 arm64 VM">
+```c
+#include <stdio.h>
+
+int main(void) {
+    unsigned long v;
+    printf("asking for a register only the kernel may read\n");
+    fflush(stdout);
+#if defined(__aarch64__)
+    __asm__ volatile("mrs %0, sctlr_el1" : "=r"(v));   // ARM
+#else
+    __asm__ volatile("mov %%cr3, %0" : "=r"(v));       // x86-64
+#endif
+    printf("got %lx\n", v);
+}
 ```
 <Output>
-```
-1,000,000 writes of 1 byte :   695.8 ms
-      245 writes of 4 KB   :     0.2 ms
+```text
+$ ./priv
+asking for a register only the kernel may read
+$ echo $?
+132
 ```
 </Output>
 </TryIt>
 
-Both versions send the same megabyte. One makes a million calls and takes most of a second. The other makes 245 calls and finishes in a fraction of a millisecond, thousands of times sooner. Times change from machine to machine and run to run, but the second line always comes out thousands of times smaller than the first.
+The last `printf` never ran. When the core met the forbidden instruction, it stopped the program and jumped into the kernel. A jump like this, caused by an instruction the core can't carry out, is called a **fault**. The kernel then ended the program. The shell reports 132, which is 128 plus 4, and 4 is the number for "illegal instruction". This machine has an ARM processor. On x86-64 Linux, the kernel ends the same program with a segmentation fault.
 
-</Sub>
+<DeepDive kind="detail" title="Are there only two modes?" answer="x86 processors have four levels and ARM has its own set, but Linux runs programs in one of them and itself in another.">
 
-<Sub n="1.2" title="What the numbers say">
-
-Nothing was stored anywhere, so the time went into the calls themselves. Divide about 700 milliseconds by a million and each call cost roughly 700 **nanoseconds**, where a nanosecond is a billionth of a second. That includes Python's own loop, so the trip itself is probably a bit cheaper, and section 3 puts it at about 600.
-
-Six hundred nanoseconds is nothing once. A million times, it's most of a second. And it's hard to explain, since a call that does no work at all still spends hundreds of nanoseconds. Something expensive happens on every trip, and to find it we have to ask why there's a border to cross in the first place.
-
-</Sub>
-
-<SectionHeading n="02" id="boundary">Why there's a border at all</SectionHeading>
-
-<Sub n="2.1" title="Two privilege modes">
-
-<Why>Why can't your program just talk to the disk itself?</Why>
-
-Because then every program could. A bug in your text editor could scribble over the filesystem, and any program could read another program's memory or reprogram the network card to watch other people's traffic. Something has to stand between programs and the hardware.
-
-Processors enforce this themselves. A core runs in one of (at least) two **modes**. In **user mode**, where your code runs, the instructions that talk to hardware or change which memory belongs to which program are forbidden. If your program tries one, the processor stops it with a **fault** and hands control to the kernel, which usually ends the program. In **kernel mode** those instructions work, and only the kernel runs there. The mode a piece of code runs in is its **privilege level**. (ARM processors, like the ones in recent Macs, call these levels EL0 for user code and EL1 for the kernel.)
+x86 processors number their levels from 0 to 3, and they are usually drawn as rings. Linux uses ring 0 for the kernel and ring 3 for programs. ARM calls its levels EL0 for programs and EL1 for the kernel. EL2 is for software that runs virtual machines, and EL3 is for the machine's firmware. On many newer ARM servers, a Linux that runs directly on the hardware uses EL2 for itself.
 
 <Picture
   src="/images/chapters/07-syscalls-kernel-boundary/x86-protection-rings.png"
   alt="Four nested circles labelled Ring 0 (kernel) at the centre, Rings 1 and 2 (device drivers) and Ring 3 (applications) outermost, with a scale from most to least privileged"
-  caption="x86 chips actually define four privilege levels, drawn as rings with the kernel at the centre. Linux, Windows and macOS use only two: ring 0 is kernel mode and ring 3 is user mode. The two middle rings, intended for device drivers, go unused, and drivers on these systems run in ring 0 with the rest of the kernel."
+  caption="The four x86 rings. Rings 1 and 2 were meant for device drivers. Linux, Windows and macOS leave them unused, and most drivers run in ring 0 together with the rest of the kernel."
   credit="Image: Hertzsprung at English Wikipedia, CC BY-SA 3.0, via Wikimedia Commons"
   href="https://commons.wikimedia.org/wiki/File:Priv_rings.svg"
   narrow
   paper
 />
 
+</DeepDive>
+
 </Sub>
 
-<Sub n="2.2" title="The one door in">
+The payment details are now safe from the shop. The shop also can't write its log any more, because that needs the disk. Only the kernel can use the disk, so the shop needs a way to ask it.
 
-That leaves a puzzle. If your program can't touch the disk, how does it ever read a file?
+<SectionHeading n="03" id="crossing">Version 3: one way in</SectionHeading>
 
-Think of a bank vault with a teller window. You can't walk into the vault, and the bank doesn't want other customers walking in either. So you fill out a slip, hand it through the window, and wait while the teller checks it, fetches what you asked for, and passes it back. Your program asks the kernel for things the same way, and the processor provides the window.
+<Sub n="3.1" title="A number and one entry point">
 
-<Why>Why not let programs call into the kernel like any other function?</Why>
+The kernel has functions that open files and write to them. We could let the shop jump straight to one of them, and have the core change to kernel mode on the way.
 
-Because a program that could jump to any address in the kernel could jump past the line that checks its permissions. So the processor offers exactly one way in: a special instruction (`syscall` on x86-64 chips, `svc` on ARM chips such as Apple's), which we'll call the **trap instruction**. Before running it, your program puts a number in a **register**, one of the handful of tiny storage slots inside the processor, to say which service it wants: `read`, `write`, or `openat` (open a file). The arguments go in other registers. The trap instruction switches the processor to kernel mode and jumps to a single entry point that the kernel chose when the machine booted.
+But a program that can jump to one address in the kernel can jump to any of them. The function that opens a file begins by looking at whether the caller may use it. The shop could jump to the line after that, and the kernel would open the payments file for it.
 
-That whole request through the door is a **system call**, or **syscall**. It's a controlled transfer into code you can't see, running at a privilege level you don't have, and the kernel promises to check every argument, do the thing, and hand control back, or fail with an error code and leave the system intact.
+So the program doesn't get to choose the address. When the machine starts, the kernel gives each core one address, its <Hover tip="This is how 64-bit x86 works. On ARM, the kernel gives the core the address of a small table. The instruction for a system call always leads to the same place in that table, and faults and interrupts have their own places.">**entry point**</Hover>. A special instruction does two things together: it changes the core to kernel mode and jumps to that address. On x86-64 the instruction is called `syscall`, and on ARM it is `svc`.
+
+The shop is allowed to run this instruction, although it can't change the mode in any other way. From the moment the core is in kernel mode, it runs the kernel's code at the kernel's address. The shop's code runs again only after the kernel has changed the mode back.
+
+Since every request arrives at the same place, the program has to say what it wants. It puts a number in a register before the special instruction, and the kernel looks the number up in a table of its functions. Such a request is a **system call**, or **syscall**.
+
+| Request | Number on x86-64 | Number on ARM64 |
+|---|---|---|
+| `read` from a file | 0 | 63 |
+| `write` to a file | 1 | 64 |
+| `openat`, open a file | 257 | 56 |
+
+A number that isn't in the table gets an error back. When a program wants something from the kernel, such as more memory or a network connection, it uses one of these numbers.
+
+<DeepDive kind="detail" title="How many system calls are there?" answer="More than 350 on x86-64 in Linux 6.12. Programs usually make them through the C library.">
+
+They cover every area of the kernel's work: files, memory, processes, networking and time.
 
 <Picture
   src="/images/chapters/07-syscalls-kernel-boundary/linux-kernel-map.png"
   alt="A large grid map of the Linux kernel: columns for human interface, system, processing, memory, storage and networking, rows from user space interfaces at the top down to hardware at the bottom"
-  caption="What sits behind the door. Each column of this map of the Linux kernel is one area of its work: processes, memory, storage, networking and so on. The top row is the system calls, the only way in from user space. Everything below it, down to the hardware in the bottom row, runs in kernel mode."
+  caption="A map of the Linux kernel. Each column is one area of its work. The top row is what programs can use, mostly system calls. The bottom row is the hardware, and everything between the two runs in kernel mode."
   credit="Image: Constantine Shulyupin, CC BY-SA 4.0, via Wikimedia Commons"
   href="https://commons.wikimedia.org/wiki/File:Linux_kernel_map.svg"
 />
 
-</Sub>
-
-<Sub n="2.3" title="Why the kernel copies your arguments">
-
-Nothing that comes through the door can be trusted, and the arguments are the first place that shows.
-
-<Why>Why doesn't the kernel just use the pointer you gave it?</Why>
-
-A **pointer** is an address in memory where data lives, and `write` takes one to say where your bytes are. A pointer you hand over might aim at the kernel's own memory, which would trick the kernel into reading its secrets for you. And your program may have several **threads**, separate flows of execution that share memory, so another thread could change the buffer while the kernel is halfway through reading it.
-
-So the kernel checks every pointer and length, then copies the bytes into memory of its own and works from the copy. That copy costs something, and it's part of why large transfers behave differently from small ones.
-
-<Callout label="Design implication">
-Everything expensive about a syscall follows from the word "controlled". Each crossing has to switch privilege level, set the kernel up to run safely, check pointers that user code could have changed, and eventually undo all of it. You can't make one crossing much cheaper, so fast code makes fewer of them.
-</Callout>
-
-</Sub>
-
-<SectionHeading n="03" id="crossing">Inside one write()</SectionHeading>
-
-<Sub n="3.1" title="One write(), across the border and back">
-
-Our program calls `write(fd, buf, 9)`. The first argument is the descriptor of the log file; say the program opened the log earlier and the kernel handed back descriptor 3. `buf` is a pointer to the line itself, the eight characters of `buy milk` plus the newline that ends the line, and 9 is how many bytes that makes. The function your code calls isn't the kernel's. It lives in **libc**, the standard C library that nearly every program on a Unix-like system links in, and it's a small wrapper whose only job is to set up the trap.
-
 <Picture
   src="/images/chapters/07-syscalls-kernel-boundary/linux-syscall-interface-and-glibc.png"
   alt="Two applications on the right; arrows labelled function calls go into a green ring labelled GNU C Library, and arrows labelled system calls go into a red inner ring labelled System Call Interface, around the kernel's memory manager, scheduler, file system, network and I/O parts"
-  caption="The same layering on Linux. Programs mostly make function calls into glibc, Linux's usual C library, and glibc's wrappers make the system calls. A program can also make a system call directly, without libc. Either way, the red System Call Interface ring is the only way to reach the kernel's parts in the middle. The drawing is from 2013, and Linux has added system calls since."
+  caption="Programs mostly call functions in the C library, the green ring, and the library makes the system calls. A program can also make a system call without the library. Both go through the red ring."
   credit="Image: ScotXW, CC BY-SA 3.0, via Wikimedia Commons"
   href="https://commons.wikimedia.org/wiki/File:Linux_kernel_System_Call_Interface_and_glibc.svg"
   narrow
   paper
 />
 
-Kernel code needs two things of its own for this. One is the **syscall table**, an array indexed by the number in the register, listing the handler function for each service. The other is a separate **stack**, the scratch memory code uses for its local variables and return addresses. The processor switches to it on entry, so kernel code never runs on memory your program controls.
+</DeepDive>
 
-Watch the whole round trip. The seven frames below are one `write()`.
+</Sub>
+
+<Sub n="3.2" title="Following one log line">
+
+When the shop started, it opened `shop.log` with a system call. The kernel looked at the file's permissions, saw that the shop may write to it, and gave back a small number, 3. This number is a **file descriptor**. It stands for the open file in every later call. The kernel keeps a list for each process of what its numbers mean.
+
+Now an order is paid. The shop has the line `order 1042 paid` in its memory. With the newline character at the end, it is 16 bytes long. The shop calls `write(3, line, 16)`.
+
+The `write` that you call from C is a small function in the C library, <Hover tip="On most Linux systems this is glibc. Python, Ruby and many other languages use it too. Go programs on Linux usually make their system calls directly, without it.">libc</Hover>. It puts the number and the arguments in the right registers and runs the special instruction.
 
 <Scene
-  title="One write(fd, buf, 9) across the kernel boundary"
-  regions={[
-    { id: "app", label: "Your program", sub: "user mode · can't touch hardware", col: 0, row: 0 },
-    { id: "regs", label: "Registers", sub: "the number and the arguments", col: 1, row: 0, span: 2 },
-    { id: "kern", label: "Kernel", sub: "kernel mode · full powers", col: 0, row: 1, span: 2 },
-    { id: "file", label: "Log file", sub: "kept by the kernel", col: 2, row: 1 },
-  ]}
+  title="write(3, line, 16), from the shop to the kernel and back, on x86-64"
   itemWidth={120}
+  regions={[
+    { id: "app", label: "The shop", sub: "user mode", col: 0, row: 0 },
+    { id: "regs", label: "Registers", sub: "in the core", col: 1, row: 0, span: 2 },
+    { id: "kern", label: "Kernel", sub: "kernel mode", col: 0, row: 1, span: 2 },
+    { id: "file", label: "shop.log", sub: "in memory", col: 2, row: 1 },
+  ]}
   frames={[
-    { caption: "Your code calls `write(fd, buf, 9)`. So far it's an ordinary function call, and `buf` holds the 9 bytes of `buy milk`.",
-      items: [
-        { id: "buf", at: "app", label: "buf", sub: "buy milk\\n", tone: "new" },
-      ],
-      focus: ["app"] },
-    { caption: "The **libc wrapper** puts the syscall number and the three arguments in registers. This is the last instruction your program runs before leaving user mode.",
+    { caption: "The shop has the line in its own memory and calls `write(3, line, 16)`. The core is in user mode.",
+      items: [{ id: "buf", at: "app", label: "line", sub: "16 bytes", tone: "new" }], focus: ["app"] },
+    { caption: "The libc function puts the number for `write` and the three arguments in registers.",
       add: [
-        { id: "r1", at: "regs", label: "write", sub: "syscall number", tone: "accent" },
-        { id: "r2", at: "regs", label: "fd 3", sub: "which file", tone: "accent" },
-        { id: "r3", at: "regs", label: "&buf", sub: "where the bytes are", tone: "accent" },
-        { id: "r4", at: "regs", label: "len 9", sub: "how many", tone: "accent" },
-      ],
-      focus: ["regs"] },
-    { caption: "The **trap instruction** switches the processor to kernel mode and jumps to the kernel's one entry point, and the processor moves onto the kernel's own stack. Your program is paused.",
-      add: [{ id: "entry", at: "kern", label: "entry point", sub: "chosen at boot", tone: "accent" }],
-      change: [{ id: "buf", tone: "dim" }],
-      focus: ["kern"], arrow: { from: "app", to: "kern", label: "trap" } },
-    { caption: "The entry point looks the number up in the **syscall table** and jumps to the handler for `write`.",
-      change: [{ id: "entry", label: "write handler", sub: "from the syscall table" }],
-      focus: ["kern"] },
-    { caption: "The handler checks that `fd 3` is open for writing and that all 9 bytes at `&buf` belong to your program. Then it **copies** them into kernel memory, so nothing you do afterwards can change them.",
-      add: [{ id: "copy", at: "kern", label: "kernel copy", sub: "buy milk\\n", tone: "new" }],
-      change: [{ id: "buf", tone: "default" }],
-      focus: ["kern"], arrow: { from: "app", to: "kern", label: "copy 9 bytes" } },
-    { caption: "Only now does the part you wanted happen: the kernel hands the line to the filesystem, which adds it to the log file (chapter 08 follows it from here). For `/dev/null` the handler never needs the bytes, so there's no copy and no store, and the call returns.",
-      change: [{ id: "copy", tone: "ok" }],
-      add: [{ id: "line", at: "file", label: "buy milk", tone: "ok" }],
-      focus: ["file"], arrow: { from: "kern", to: "file", label: "store the line" } },
-    { caption: "The kernel puts your registers back and returns to user mode with the answer, 9 bytes written. On the way out it may run another thread first. The round trip cost about **600 ns** before any real work.",
-      remove: ["r1", "r2", "r3", "r4", "entry", "copy"],
-      add: [{ id: "ret", at: "regs", label: "result 9", sub: "bytes written", tone: "ok" }],
-      change: [{ id: "buf", tone: "default" }],
+        { id: "r1", at: "regs", label: "1", sub: "number for write", tone: "accent" },
+        { id: "r2", at: "regs", label: "3", sub: "which file", tone: "accent" },
+        { id: "r3", at: "regs", label: "address", sub: "where the line is", tone: "accent" },
+        { id: "r4", at: "regs", label: "16", sub: "how many bytes", tone: "accent" },
+      ], focus: ["regs"] },
+    { caption: "It runs `syscall`. The core changes to kernel mode and jumps to the entry point. The code there first switches to a piece of the kernel's own memory and saves the shop's registers in it.",
+      add: [{ id: "k", at: "kern", label: "entry point", sub: "set at boot", tone: "accent" }, { id: "sv", at: "kern", label: "registers", sub: "the shop's, saved" }], change: [{ id: "buf", tone: "dim" }],
+      focus: ["kern"], arrow: { from: "app", to: "kern", label: "syscall" } },
+    { caption: "The kernel looks up number 1 in its table and calls the write function.",
+      change: [{ id: "k", label: "write function", sub: "entry 1 in the table" }], focus: ["kern"] },
+    { caption: "The write function looks at the arguments. 3 has to be a file that the shop opened for writing, and the address has to lie in the part of memory that belongs to programs. Both are fine.",
+      add: [{ id: "ok", at: "kern", label: "3 is shop.log", sub: "open for writing", tone: "ok" }, { id: "ok2", at: "kern", label: "address", sub: "in the programs' part", tone: "ok" }], focus: ["kern"] },
+    { caption: "The kernel copies the 16 bytes from the shop's memory to the file's data, which it keeps in memory. It writes them to the disk a little later.",
+      add: [{ id: "copy", at: "file", label: "order 1042 paid", sub: "16 bytes", tone: "ok" }], change: [{ id: "buf", tone: "default" }], remove: ["ok", "ok2"],
+      focus: ["file"], arrow: { from: "kern", to: "file", label: "copy" } },
+    { caption: "The kernel puts the result, 16 bytes written, in a register. It restores the registers that the shop still needs, changes the core back to user mode, and the shop continues after its call to `write`.",
+      remove: ["r1", "r2", "r3", "r4", "k", "sv"], add: [{ id: "ret", at: "regs", label: "16", sub: "bytes written", tone: "ok" }],
       focus: ["app"], arrow: { from: "kern", to: "app", label: "return" } },
   ]}
 />
 
-Only the fifth and sixth frames depend on the log file, the copy and the store, and for `/dev/null` the handler does neither. It checks the descriptor and reports all the bytes as written. Registers, trap, table lookup and return happen the same way for any file. So when you write to `/dev/null`, nearly the whole price is the crossing itself.
+The core worked for the same process the whole time, so there was no context switch.
+
+`write` returned before the line was on the disk. The kernel collects written data in memory and sends it to the disk later, because disks are slow. [Chapter 08](/topics/08-filesystems) covers that part, and what to do if the power fails in between.
 
 </Sub>
 
-<Sub n="3.2" title="What 600 nanoseconds adds up to">
+<Sub n="3.3" title="When the arguments are an attack">
 
-A `write()` to `/dev/null` takes somewhere between a few hundred nanoseconds and a microsecond, depending on the processor, the operating system and the security fixes in 3.3. We'll use 600 ns as a round figure, and you should measure your own.
+In the fifth step, the kernel looked at the arguments before it used them. To see why, leave that step out and let an attacker control the shop.
 
-<Why>Is that a lot?</Why>
+The kernel's own memory holds things the shop must never see, such as data that other programs have just read or written. The shop can't read that memory in user mode. But the kernel can, and the shop can choose the address it passes to `write`.
 
-Try it on a real case. A service writes each log line with its own `write()` and logs four million lines a minute. That's four million crossings at 600 ns each, about 2.4 seconds of every minute spent crossing before any bytes go anywhere. If it collects a hundred lines per call, there are 40,000 crossings and the cost falls to about 24 milliseconds.
-
-That arithmetic also says a syscall per item caps a loop at under two million items a second (one second divided by 600 ns), before any of your own work. The classic ways to hit that are logging with an unbuffered `write` per line and reading a file a byte at a time. Section 5 is about avoiding both.
-
-</Sub>
-
-<Sub n="3.3" title="Why the price has moved">
-
-Old measurements of syscall cost are hard to reproduce, and the cause is probably the security flaw from our opening.
-
-Modern processors start working on instructions before they know they're needed. They guess which way the program will branch, and throw the work away if the guess was wrong. This is called **speculative execution**. In 2018 researchers showed that a user program could read the traces of that thrown-away work and use them to learn kernel memory it was never allowed to see. The two families of attack were named Meltdown and Spectre.
-
-Linux's defence against Meltdown is **kernel page table isolation**, or KPTI. A **page table** is the map the processor uses to decide which memory addresses a program may use (chapter 04 covers it). With KPTI, while your program runs in user mode, almost none of the kernel is on that map, so there's nothing to read. The price is that every crossing now swaps the map on the way in and swaps it back on the way out. The defences against Spectre add more work at the border, such as clearing the processor's branch-prediction state when control changes sides.
-
-<Why>Why can't you reproduce a syscall benchmark from before 2018?</Why>
-
-Because on processors affected by Meltdown, every syscall now does that extra work, and syscall-heavy workloads got noticeably slower. Not every processor is affected, so the size of the change depends on the hardware, and on yours it may be small. If an old benchmark's numbers look impossibly good, this is most likely why, and you didn't do anything wrong. [Chapter 44](/topics/44-speculative-execution) covers the mitigations themselves.
-
-So a crossing is expensive, and it got dearer. Does every call that talks to the kernel pay in full?
-
-</Sub>
-
-<SectionHeading n="04" id="not-crossing">Calls that skip the door</SectionHeading>
-
-<Sub n="4.1" title="Data without authority">
-
-Some questions a program asks need the kernel's data but none of its authority. The best example is the time. Our logging program asks for it constantly, to stamp every line, and reading a clock changes nothing and needs no permission. Sending every such question through the door would be a waste.
-
-So the kernel keeps a **page** of memory (the 4 KB or 16 KB unit that page tables hand out) holding the current time and some code to read it. Each program has its own range of memory addresses, its **address space**, and the kernel uses the page tables from section 3.3 to place that one page in every program's address space, marked read-only. Your program can read it like any of its own memory and can't change it. On Linux the page is called the **vDSO** (virtual dynamic shared object), and macOS has the same idea under the name **commpage**. When your program calls `clock_gettime`, libc jumps into that page, reads the time the kernel last stored there, adds how far a steadily ticking counter inside the processor has moved since, and returns, all in user mode. Here it is next to the `write()` from section 3:
-
-<Scene
-  title="Reading the clock without a trap, then a write() that needs one"
-  regions={[
-    { id: "app", label: "Your program", sub: "user mode", col: 0, row: 0 },
-    { id: "page", label: "Shared page", sub: "read-only · mapped into your program", col: 1, row: 0, span: 2 },
-    { id: "kern", label: "Kernel", sub: "kernel mode · hundreds of ns to enter", col: 0, row: 1, span: 3 },
-  ]}
-  itemWidth={112}
-  frames={[
-    { caption: "The kernel keeps its clock and a copy of the time in a page that every program can read but not change.",
-      items: [
-        { id: "clk", at: "kern", label: "kernel clock", sub: "keeps ticking" },
-        { id: "t", at: "page", label: "time", sub: "10:00:00.001" },
-      ],
-      focus: ["page"] },
-    { caption: "The kernel updates the page on its own as time passes. Your program didn't ask for anything, so no crossing happened.",
-      change: [{ id: "t", sub: "10:00:00.002", tone: "new" }],
-      focus: ["kern", "page"], arrow: { from: "kern", to: "page", label: "update" } },
-    { caption: "Your program calls `clock_gettime()`. libc jumps into the shared page, which is part of your own address space. The processor stays in user mode.",
-      change: [{ id: "t", tone: "accent" }, { id: "clk", tone: "dim" }],
-      focus: ["page"], arrow: { from: "app", to: "page", label: "clock_gettime()" } },
-    { caption: "The code reads the timestamp and returns it. About **15 ns**, and the kernel was never entered: no trap, no table lookup, no checking.",
-      add: [{ id: "now", at: "app", label: "now", sub: "10:00:00.002", tone: "ok" }],
-      change: [{ id: "t", tone: "default" }],
-      focus: ["app"], arrow: { from: "page", to: "app", label: "time" } },
-    { caption: "Now your program calls `write()`. The kernel owns the log file, so no shared page can answer. The call has to cross.",
-      change: [{ id: "clk", tone: "default" }],
-      focus: ["kern"], arrow: { from: "app", to: "kern", label: "write() · trap" } },
-    { caption: "That crossing is the expensive one, about **600 ns**, roughly forty times the clock read. In the code the two calls look alike, and one crosses the border and one doesn't.",
-      add: [{ id: "w", at: "kern", label: "write handler", sub: "the whole trip", tone: "accent" }],
-      focus: ["kern"] },
+<StepSequence
+  title="Without that step, the kernel reads its own memory for the attacker"
+  actors={["shop", "kernel", "shop.log"]}
+  messages={[
+    { from: 0, to: 1, label: "write(3, X, 16)", note: "The attacker passes X, an address inside the kernel's memory. The shop itself can't read X." },
+    { from: 1, to: 1, label: "read X", note: "The kernel runs in kernel mode, so reading X works. It takes 16 bytes of its own private data." },
+    { from: 1, to: 2, label: "16 bytes", note: "It adds them to the log file, as it was asked to." },
+    { from: 0, to: 1, label: "read shop.log", note: "The shop reads its own log file, which it is allowed to do." },
+    { from: 1, to: 0, label: "the secret", note: "The attacker now has 16 bytes of kernel memory, and can repeat this with the next address." },
   ]}
 />
 
-This only works if user code is allowed to read that counter. On some virtual machines the counter the kernel uses can't be read from user mode, and there `clock_gettime` quietly falls back to a real syscall. That's how a program that reads the clock for every log line can run fine on a laptop and spend a surprising share of its time in the kernel on a cloud server.
+So the kernel makes sure that every argument is allowed. For `write`, the whole range of addresses must lie in the part of memory meant for programs. If any of it lies outside, the call fails. An address can also be in the right part and still have nothing behind it. Then the copy fails, and the call returns an error too.
 
-</Sub>
-
-<Sub n="4.2" title="Calls that never leave libc">
-
-Skipping the door through a shared page is one trick, and there's another that catches people out. Some functions that look like system calls are answered by libc from something it remembered earlier. On macOS, `getpid` (which returns your process's ID number) is one: libc asks the kernel once at startup and returns the stored number ever after. `sbrk(0)`, which asks where the program's heap currently ends, is a plain variable read. Linux's glibc used to cache `getpid` the same way, until version 2.25 in 2017, and now does a real syscall.
-
-Before the numbers, a guess.
-
-<Predict
-  q="You time getpid() in a loop on a Mac to measure syscall overhead, and get about 1 ns per call. What did you measure?"
-  options={[
-    "The real cost of a syscall on a fast chip",
-    "A libc function returning a value it cached at process start",
-    "A compiler bug that deleted the loop",
-    "The vDSO reading the process table",
-  ]}
-  answer={1}
->
-libc remembered the answer at startup, so `getpid()` never reaches the kernel. A real crossing, `write()` to `/dev/null`, probably costs several hundred times more. Nothing in the C source tells you which kind of call you've got.
-</Predict>
-
-You can see the ordering yourself. This C program times three calls the same way, a million each, using `clock_gettime` as its stopwatch. Save it as `cross.c`, compile it with `clang -O2 cross.c -o cross` (use `cc` on Linux) and run `./cross`.
-
-<TryIt what="Time getpid, clock_gettime and write to /dev/null" lang="c" toolchain="clang -O2">
+<TryIt what="Give the kernel bad arguments" lang="c" toolchain="gcc 14.2, Linux 6.12 arm64 VM">
 ```c
+#include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
-#include <time.h>
+#include <string.h>
 #include <unistd.h>
 
-static double ns_per_call(void (*f)(void), long n) {
-    struct timespec a, b;
-    clock_gettime(CLOCK_MONOTONIC, &a);
-    for (long i = 0; i < n; i++) f();
-    clock_gettime(CLOCK_MONOTONIC, &b);
-    return ((b.tv_sec - a.tv_sec) * 1e9 + (b.tv_nsec - a.tv_nsec)) / n;
-}
-
-static int fd;
-static void do_getpid(void) { volatile int p = getpid(); (void)p; }
-static void do_clock(void)  { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); __asm__ volatile("" :: "r"(t.tv_nsec)); }
-static void do_write(void)  { write(fd, "x", 1); }
-
 int main(void) {
-    fd = open("/dev/null", O_WRONLY);
-    long n = 1000000;
-    printf("getpid()                 %6.1f ns\n", ns_per_call(do_getpid, n));
-    printf("clock_gettime()          %6.1f ns\n", ns_per_call(do_clock, n));
-    printf("write(/dev/null, 1 byte) %6.1f ns\n", ns_per_call(do_write, n));
-    return 0;
+    int fd = open("shop.log", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+
+    ssize_t n = write(fd, "order 1042 paid\n", 16);
+    printf("good address: %zd\n", n);
+
+    n = write(fd, (void *)0x10, 16);         // nothing is there
+    printf("bad address:  %zd, %s\n", n, strerror(errno));
+
+    n = write(99, "order 1042 paid\n", 16);  // 99 was never opened
+    printf("bad file:     %zd, %s\n", n, strerror(errno));
 }
 ```
 <Output>
-```
-getpid()                    0.9 ns
-clock_gettime()            14.7 ns
-write(/dev/null, 1 byte)  625.6 ns
+```text
+good address: 16
+bad address:  -1, Bad address
+bad file:     -1, Bad file descriptor
 ```
 </Output>
 </TryIt>
 
-That first line is a single nanosecond, which no trap could ever manage, so `getpid` never left the process. The clock read costs a few dozen instructions' worth of time, since it ran code in the shared page. And `write` costs about forty times the clock, and several hundred times `getpid`. Your absolute numbers will most likely differ (the clock line sometimes doubles when the machine is busy), and the ordering won't. If you run this on Linux, expect `getpid` to look much closer to `write` than to the clock, because after the glibc change it's a real crossing there.
+The compiler prints a warning about the bad address, which is expected here.
 
-So there are three ways to get information out of the kernel. A real syscall (`write`, `read`, `openat`) traps, checks and returns, and costs hundreds of nanoseconds. The vDSO or commpage (`clock_gettime`, `gettimeofday`) reads kernel data mapped read-only, for about 15 ns. A cache inside libc (`getpid` on macOS) costs about a nanosecond.
+Some arguments can also change while the kernel looks at them. When the shop opens a file, it passes the address of the file's name. A second <Hover tip="A thread is a stream of instructions inside a process. All threads of a process share its memory, so one can change data that another is using. Chapter 06 introduces them.">thread</Hover> in the shop could replace the name `shop.log` with another one just after the kernel has looked at it. Linux therefore copies the name into its own memory first, and then uses only the copy.
 
-<Callout label="Common mistake" kind="warn">
-Benchmarking "syscall overhead" with `getpid`. It's the simplest syscall, so it's a natural choice, and on macOS it measures nothing at all. Use a call that must reach the kernel, like `write` to `/dev/null`, and confirm that it did with `strace -c` on Linux or `dtruss -c` on macOS, which count the real crossings.
-</Callout>
-
-Calls that can't avoid the door will always cost hundreds of nanoseconds each, so the only thing left to change is how many of them we make.
+<Checkpoint n={1}
+  have={[
+    "Programs run in user mode and can't touch the disk, the network card or each other's memory.",
+    "A program asks the kernel with a system call: a number and some arguments in registers, then one special instruction.",
+    "The kernel makes sure the arguments are allowed before it uses them.",
+  ]}
+  broken="Every system call does all of these steps, even to write 16 bytes. And devices have no way yet to tell the kernel that something has happened."
+  q="An attacker controls the shop and calls write with a file descriptor of 7. The database has its payments file open under the number 7. Can the shop write to it?"
+>
+No. The kernel keeps a separate list of descriptors for each process. In the
+shop's list, 7 is either unused, and the call fails, or it stands for a file that
+the shop opened or was given.
+</Checkpoint>
 
 </Sub>
 
-<SectionHeading n="05" id="batching">Making fewer trips</SectionHeading>
+<SectionHeading n="04" id="feel-it">What one system call costs</SectionHeading>
 
-<Sub n="5.1" title="Collecting lines into one write">
+<Sub n="4.1" title="A million log lines">
 
-Take our logging service at 500,000 lines a second, one `write()` per line. That's 500,000 crossings at 600 ns each, 300 ms of every second. A processor is made of several **cores**, each able to run one thread at a time, so that's 30% of one core spent on crossing, before any line has reached a disk.
+To measure the cost of entering the kernel, we need a call that does almost no work when it gets there. Linux has a special file, `/dev/null`, that throws away everything written to it. A `write` to it takes all the usual steps in and out, but nothing is stored.
 
-If a crossing costs about the same whether it carries one line or forty, carry forty. The program keeps a **buffer**, a block of its own memory, and copies each line into it instead of calling the kernel. Only when the buffer is full does it make one `write()` for everything in it. Copying into your own memory involves no crossing, so each line costs a few nanoseconds. With log lines of about 100 bytes, a 4 KB buffer holds about forty of them.
+This script writes about a million of our 16-byte lines to it, first with one line in each call, then with 256 lines in each call. 256 lines are 4,096 bytes.
 
-<Scene
-  title="Forty log lines, one crossing"
-  regions={[
-    { id: "app", label: "Your program", sub: "makes a line", col: 0, row: 0 },
-    { id: "buf", label: "Buffer", sub: "your own memory · no crossing · 4 KB", col: 1, row: 0, span: 2 },
-    { id: "kern", label: "Kernel", sub: "hundreds of ns per crossing", col: 0, row: 1, span: 3 },
+<TryIt what="The same million lines, in a million calls and in 3,907" lang="python" toolchain="Python 3.13, Linux 6.12 arm64 VM">
+```python
+import os, time
+
+line = b"order 1042 paid\n"                 # 16 bytes
+fd = os.open("/dev/null", os.O_WRONLY)      # throws away every write
+
+start = time.perf_counter()
+for _ in range(1_000_000):
+    os.write(fd, line)                      # one line per call
+one = time.perf_counter() - start
+
+block = line * 256                          # 4,096 bytes
+start = time.perf_counter()
+for _ in range(1_000_000 // 256 + 1):
+    os.write(fd, block)                     # 256 lines per call
+many = time.perf_counter() - start
+
+print(f"1,000,000 calls with 1 line each: {one * 1000:6.1f} ms")
+print(f"  3,907 calls with 256 lines each: {many * 1000:5.1f} ms")
+```
+<Output>
+```text
+1,000,000 calls with 1 line each:  187.5 ms
+  3,907 calls with 256 lines each:   0.7 ms
+```
+</Output>
+</TryIt>
+
+Divide each time by its number of calls, and both come to a little under 200 nanoseconds per call. The amount of data made no difference here, because `/dev/null` never looks at it.
+
+Some of that time is Python's own work. The same loop in C takes about 130 ns per call, and we'll use that figure from here on. It comes from a virtual machine with four ARM cores. On macOS, on a laptop, the same C program took about 350 ns.
+
+</Sub>
+
+<Sub n="4.2" title="Where the time goes">
+
+An ordinary function call takes a nanosecond or two. A system call has to do more: change the mode, save the registers, look up the number, look at the arguments, and undo all of it on the way out.
+
+Some processors need one more step. They have a flaw called Meltdown, found in 2018, and because of it the core has to change the page table on the way into the kernel and again on the way out. At 3 GHz that adds roughly 67 ns to each call.
+
+<DeepDive kind="detail" title="What is Meltdown, and how much did the fix cost?" answer="Programs could find out what was in the kernel's memory. The fix keeps most of the kernel out of the page table while a program runs.">
+
+Section 2 said that the kernel's memory is in every program's map, marked so that only kernel mode can use it. On many processors of that time, a program could still find out what was stored there. [Chapter 44](/topics/44-speculative-execution) explains the attack.
+
+Linux now takes nearly all of the kernel out of the map while a program runs, which is called **page table isolation**. The core has to change to the full map on every entry to the kernel and back on every exit. [The kernel's documentation](https://docs.kernel.org/arch/x86/pti.html) puts each change at around a hundred cycles. At 3 GHz a hundred cycles are about 33 ns, and there are two changes.
+
+Programs that make many system calls became slower with no change to their own code. In [one early test](https://www.postgresql.org/message-id/20180102222354.qikjmf7dvnjgbkxe@alap3.anarazel.de), the PostgreSQL database handled about 7% fewer read-only transactions a second with the fix on.
+
+Many newer processors don't have the flaw. You can ask your machine. This is the answer on our virtual machine:
+
+```text
+$ cat /sys/devices/system/cpu/vulnerabilities/meltdown
+Not affected
+```
+
+Where the fix is on, the line begins with `Mitigation: PTI`.
+
+</DeepDive>
+
+</Sub>
+
+For one order, 130 ns is far too short to notice. But during a big sale you turn on detailed logging, and the shop writes 500,000 lines a second. At 130 ns each, that takes 65 ms of every second, or 6.5% of one core, only to enter and leave the kernel. We can't make one call much cheaper, so the next version makes fewer of them.
+
+<SectionHeading n="05" id="batching">Version 4: make fewer system calls</SectionHeading>
+
+<Sub n="5.1" title="Collect the lines first">
+
+The shop can keep a **buffer**, a piece of its own memory where it collects log lines. Adding a line copies 16 bytes inside the shop's memory and needs no system call. When the buffer holds 4,096 bytes, the shop makes one `write` for all 256 lines. Sending out what is in the buffer is called **flushing** it.
+
+<Timeline end={560} unit="ns" ticks={[0, 130, 260, 390, 520]}
+  lanes={[
+    { label: "one per line", blocks: [
+      { from: 0, to: 130, tone: "a", label: "line 1" }, { from: 130, to: 260, tone: "a", label: "line 2" },
+      { from: 260, to: 390, tone: "a", label: "line 3" }, { from: 390, to: 520, tone: "a", label: "line 4" },
+    ] },
+    { label: "buffered", blocks: [
+      { from: 0, to: 130, tone: "c", label: "lines 1-256" }, { from: 130, to: 260, tone: "c", label: "lines 257-512" },
+      { from: 260, to: 390, tone: "c", label: "lines 513-768" }, { from: 390, to: 520, tone: "c", label: "lines 769-1024" },
+    ] },
   ]}
-  itemWidth={104}
-  frames={[
-    { caption: "Your program produces its first log line. Calling `write()` for it now would cost a whole crossing.",
-      items: [{ id: "l1", at: "app", label: "line 1", sub: "buy milk", tone: "new" }],
-      focus: ["app"] },
-    { caption: "Instead it copies the line into the buffer, which is ordinary memory in your own program. The kernel isn't involved, so the copy takes a few nanoseconds.",
-      change: [{ id: "l1", at: "buf", tone: "default" }],
-      focus: ["buf"], arrow: { from: "app", to: "buf", label: "copy" } },
-    { caption: "Lines 2, 3 and the rest pile up the same way. A 4 KB buffer holds about 40 lines of 100 bytes. None of them has crossed.",
-      add: [
-        { id: "l2", at: "buf", label: "line 2", sub: "buy eggs" },
-        { id: "l3", at: "buf", label: "line 3", sub: "buy tea" },
-        { id: "more", at: "buf", label: "37 more", sub: "lines", tone: "dim" },
-      ],
-      focus: ["buf"] },
-    { caption: "The buffer is full, so now the program makes one `write()` of about 4 KB. The kernel checks and copies the whole block once.",
-      remove: ["l1", "l2", "l3", "more"],
-      add: [{ id: "batch", at: "kern", label: "40 lines", sub: "4 KB, one trip", tone: "accent" }],
-      focus: ["kern"], arrow: { from: "buf", to: "kern", label: "write(4 KB)" } },
-    { caption: "One crossing instead of forty, so **forty times fewer**. The buffer is empty again.",
-      change: [{ id: "batch", tone: "ok" }],
-      focus: ["kern"] },
-    { caption: "The price: line 41 now sits in the buffer, in your program's memory only. If the program crashes before the next flush, the kernel never saw it, and the line is gone.",
-      add: [{ id: "l41", at: "buf", label: "line 41", sub: "not flushed yet", tone: "bad" }],
-      focus: ["buf"] },
+  caption="Four system calls at 130 ns each. Without a buffer they carry 4 lines, and with a 4 KB buffer 1,024. This counts only entering and leaving the kernel." />
+
+At 500,000 lines a second, the shop now makes 1,953 calls. They take 0.25 ms of every second, down from 65 ms.
+
+With a real file the kernel also has to copy the data and update the file. This C program writes a million lines to a file. We choose the size of its buffer when we run it, for example `./shoplog 4096`. The size has to be a multiple of 16. Its main loop looks like this:
+
+```c
+for (int i = 0; i < 1000000; i++) {
+    memcpy(buf + used, "order 1042 paid\n", 16);
+    used += 16;
+    if (used == size) {                    // full: flush
+        write(fd, buf, used);
+        used = 0;
+    }
+}
+```
+
+<DeepDive kind="detail" title="The whole program" answer="shoplog.c, compiled with gcc -O2 -o shoplog shoplog.c">
+
+```c
+#include <fcntl.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+int main(int argc, char **argv) {
+    size_t size = atoi(argv[1]), used = 0;     // size of the buffer
+    char *buf = malloc(size);
+    int fd = open("shop.log", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    for (int i = 0; i < 1000000; i++) {
+        memcpy(buf + used, "order 1042 paid\n", 16);
+        used += 16;
+        if (used == size) {                    // full: flush
+            write(fd, buf, used);
+            used = 0;
+        }
+    }
+    if (used) write(fd, buf, used);
+}
+```
+
+</DeepDive>
+
+| Buffer | `write` calls | Time |
+|---|---|---|
+| 16 bytes, one line | 1,000,000 | 170 ms |
+| 64 bytes | 250,000 | 43 ms |
+| 1 KB | 15,625 | 4 ms |
+| 4 KB | 3,907 | 2 ms |
+| 64 KB | 245 | 2 ms |
+| 1 MB | 16 | 2 ms |
+
+The times are the middle one of three runs, on the same virtual machine, with the file on a filesystem that is kept in memory. Up to 4 KB, a larger buffer makes the program much faster. After that there is hardly anything left to save, so buffers of 4 or 8 KB are common.
+
+`printf` in C, `open()` in Python and `BufWriter` in Rust already collect output in a buffer. If a program makes far too many small writes, look for code that writes without the buffer, or flushes it after every line.
+
+</Sub>
+
+<Sub n="5.2" title="When to flush">
+
+A buffer changes what happens when the shop stops suddenly. This script starts a small shop twice, and each time the shop writes one line and is then killed. In the second run, it flushes the buffer first.
+
+<TryIt what="Kill a program that has a line in its buffer" lang="python" toolchain="Python 3.13, Linux 6.12 arm64 VM">
+```python
+import os, signal, subprocess, sys
+
+shop = """
+import os, signal
+log = open("shop.log", "w")
+log.write("order 1042 paid\\n")        # goes into the buffer
+%s
+os.kill(os.getpid(), signal.SIGKILL)   # the shop is killed here
+"""
+
+for title, extra in [("no flush", ""), ("flush   ", "log.flush()")]:
+    subprocess.run([sys.executable, "-c", shop % extra])
+    size = os.path.getsize("shop.log")
+    print(title, "->", size, "bytes in shop.log")
+```
+<Output>
+```text
+no flush -> 0 bytes in shop.log
+flush    -> 16 bytes in shop.log
+```
+</Output>
+</TryIt>
+
+In the first run the line was only in the shop's memory, and it disappeared with the shop. In the second, the kernel already had it.
+
+A buffer also delays lines when there are few orders.
+
+<Predict
+  q="At night the shop gets one order a minute. It flushes only when its 4 KB buffer is full, and each line is 16 bytes. The buffer has just been emptied and you are watching shop.log. When do you see the next order?"
+  options={["After about a minute", "After about an hour", "After more than four hours"]}
+  answer={2}
+>
+The buffer holds 256 lines. At one line a minute it takes 256 minutes to fill,
+which is 4 hours and 16 minutes. All that time the file looks as if there were
+no orders.
+</Predict>
+
+So the shop needs a second rule for flushing. The orders themselves are safe in the database, and the log is there for people to read, so losing a few lines is acceptable.
+
+<Decision
+  q="When should the shop flush its log?"
+  options={[
+    { name: "After every line", how: "One write for each line, as before.", good: ["A killed shop loses nothing"], bad: ["500,000 calls a second during the sale, 65 ms of every second"] },
+    { name: "When the buffer is full", how: "One write for every 256 lines.", good: ["As few calls as possible"], bad: ["A killed shop loses up to 255 lines", "At night, a line can wait for hours"] },
+    { name: "When full, and once a second", how: "Whichever comes first. Errors are flushed at once.", good: ["Loses at most the last second, and never more than 255 lines", "At most one extra call a second"], bad: ["The last lines before a crash can still be missing"], chosen: true },
+  ]}
+>
+The extra call costs about 130 ns a second. The lines you need most after a crash are usually errors, and those don't wait in the buffer.
+</Decision>
+
+The C library has rules of its own. Output to a terminal is flushed at every newline, because a person is reading it. Output to a file is flushed only when the buffer is full. This explains why a program shows its messages at once in a terminal, and shows nothing for a long time when you send its output to a file.
+
+</Sub>
+
+<Sub n="5.3" title="Reading the clock without a call">
+
+Every line in a real log starts with the time. The clock belongs to the kernel, so asking for the time would cost a system call for every line, even with a buffer.
+
+But the time is no secret, and reading it changes nothing. So the kernel puts what is needed to calculate it in a piece of memory that every program can read and none can change, together with a small function that does the calculation. This is the **vDSO**. When the shop calls `clock_gettime`, libc runs that function in user mode.
+
+<StepSequence
+  title="The time comes from shared memory, the write needs the kernel"
+  actors={["shop", "vDSO", "kernel"]}
+  messages={[
+    { from: 2, to: 1, label: "update time", note: "The kernel stores the current time in the vDSO's memory regularly, whether or not a program is asking for it." },
+    { from: 0, to: 1, label: "clock_gettime()", note: "The shop calls the function in the vDSO. It runs as part of the shop, in user mode." },
+    { from: 1, to: 0, label: "10:00:00.0025", note: "The function reads the last stored time and adds what has passed since then, using a counter inside the core. This takes about **12 ns**." },
+    { from: 0, to: 2, label: "write()", note: "Writing to the log changes a file, so the shop has to ask the kernel. Entering and leaving it takes about **130 ns**." },
   ]}
 />
 
-Almost every logging library does this, and so does **stdio**, the C library's buffered input and output functions, including `printf`. A `printf` in a loop that writes to a file or a pipe isn't a syscall per call, because stdio collects the output and flushes it in blocks. When the output goes to a terminal, stdio flushes at every newline, so you see each line as it's printed.
+On some machines the clock can't be read this way, and `clock_gettime` makes a real system call.
 
-Put together, the arithmetic looks like this:
+<DeepDive kind="detail" title="How can you tell whether a function enters the kernel?" answer="You can't see it in the source code. Count the system calls with strace.">
+
+This program calls three functions a million times each: `getpid`, which returns the number of the process, `clock_gettime`, and a `write` to `/dev/null`. In C on our virtual machine, one call of each takes this long:
+
+<Cost items={[
+  { what: "getpid()", value: "107 ns", source: "a system call" },
+  { what: "clock_gettime()", value: "12 ns", source: "vDSO, no system call" },
+  { what: "write() of 16 bytes to /dev/null", value: "130 ns", source: "a system call" },
+]} />
+
+`strace -c` counts the system calls a program makes. These are the first rows for this one:
+
+```text
+% time     seconds  usecs/call     calls    errors syscall
+------ ----------- ----------- --------- --------- ----------------
+ 50.75    3.495644           3   1000000           getpid
+ 49.25    3.392869           3   1000001           write
+```
+
+`clock_gettime` was called a million times too and doesn't appear in the table at all.
+
+The vDSO needs a counter that programs can read and the kernel considers reliable. This shows which clock the kernel uses, here on our virtual machine:
+
+```text
+$ cd /sys/devices/system/clocksource/clocksource0
+$ cat current_clocksource
+arch_sys_counter
+```
+
+`arch_sys_counter` is the usual clock on ARM and `tsc` is the usual one on x86. Both work from the vDSO. `hpet`, an older clock in x86 machines, always needs the system call.
+
+On macOS, the C library remembers the answer to `getpid`, and the same program shows 0.7 ns for it. Linux's glibc did this too until version 2.25, released in 2017.
+
+</DeepDive>
+
+</Sub>
+
+<Sub n="5.4" title="When a buffer doesn't fit">
+
+The shop also sends product photos. For each piece of a photo, it reads from the file and writes to the network connection. The system call `sendfile` does both inside the kernel, so the photo never enters the shop's memory. The two boxes below show more calls like this. The log doesn't need them.
+
+<DeepDive kind="detail" title="Which other calls do the work of several?" answer="There are versions of read and write for many pieces of memory, many messages and many connections.">
+
+| Call | What it does in one entry to the kernel |
+|---|---|
+| `writev`, `readv` | Writes or reads several separate pieces of memory |
+| `sendfile` | Sends part of a file to a network connection |
+| `sendmmsg`, `recvmmsg` | Sends or receives many network messages |
+| `epoll_wait` | Reports which of thousands of connections have something to read |
+
+</DeepDive>
+
+<DeepDive kind="detail" title="Can a program avoid the call altogether?" answer="Yes, with io_uring. The program and the kernel share two queues in memory.">
+
+A busy server has many separate reads and writes, for different files and connections. They can't be joined into one `write`, but they can be handed over together. For this, Linux 5.1 added **io_uring** in 2019. The program puts requests in one shared queue, and the kernel puts results in the other. One system call, `io_uring_enter`, hands over everything in the first queue.
+
+A program can also ask for a kernel thread that watches the first queue. While that thread is awake, a request needs no system call.
+
+<StepSequence
+  title="A write through io_uring, with a kernel thread watching the queue"
+  actors={["server", "requests", "kernel thread", "results"]}
+  messages={[
+    { from: 0, to: 1, label: "add request", note: "The server puts its request in shared memory: write these 4,096 bytes to file 3." },
+    { from: 2, to: 1, label: "look", note: "The kernel thread keeps looking at the queue and finds the new request." },
+    { from: 2, to: 2, label: "do it", note: "It makes sure the arguments are allowed and does the write, as for a normal system call." },
+    { from: 2, to: 3, label: "add result", note: "It puts the result, 4,096 bytes written, in the second queue." },
+    { from: 0, to: 3, label: "read result", note: "The server finds the result there. It made no system call for this request." },
+  ]}
+/>
+
+The watching thread uses CPU time while it looks. After a while without work it goes to sleep, and the program has to wake it with an `io_uring_enter`. The program is also harder to write, since results can come back in any order.
+
+io_uring is a large and fairly new part of the kernel, and it has had serious security flaws. In 2023 [Google reported](https://security.googleblog.com/2023/06/learnings-from-kctf-vrps-42-linux.html) that 60% of the past year's entries in its reward programme for kernel attacks used io_uring, and that it was turned off on Google's production servers.
+
+</DeepDive>
+
+</Sub>
+
+<SectionHeading n="06" id="interrupts">Version 5: let devices interrupt</SectionHeading>
+
+So far, the shop's own instructions have brought the core into the kernel. Now a customer sends an order. It arrives at the network card as a **packet**, a small piece of data, while the core is running the shop's code. The kernel has to handle it, and the shop has no reason to make a system call at this moment.
+
+<Sub n="6.1" title="Looking regularly, or being told">
+
+The kernel could look at the card whenever the timer goes off. With a timer every 4 ms, a packet can wait almost 4 ms. If the kernel looked much more often, most looks would find nothing, and the shop would lose that time.
+
+Like the timer in [chapter 06](/topics/06-processes-scheduling#context-switch), a device can send an **interrupt**. The core stops what it is running, changes to kernel mode, and jumps to a kernel function that finds out which device it was. As with system calls, the kernel chose this address when it started.
+
+<Timeline end={8} ticks={[0, 2, 4, 6, 8]}
+  lanes={[
+    { label: "with a timer", blocks: [{ from: 0, to: 4, tone: "a", label: "shop" }, { from: 4, to: 4.4, tone: "c" }, { from: 4.4, to: 8, tone: "a", label: "shop" }] },
+    { label: "packet", blocks: [{ from: 1, to: 4, tone: "bad", label: "waiting" }] },
+    { label: "with interrupt", blocks: [{ from: 0, to: 1, tone: "a", label: "shop" }, { from: 1, to: 1.4, tone: "c" }, { from: 1.4, to: 8, tone: "a", label: "shop" }] },
+  ]}
+  caption="A packet arrives at 1 ms. The short blocks between the shop's are the kernel handling it, drawn wider than to scale. If the kernel only looks when the timer goes off, the packet waits 3 ms. With an interrupt, the kernel handles it at once." />
+
+</Sub>
+
+<Sub n="6.2" title="A short part and a long part">
+
+While the kernel's interrupt function runs, other interrupts on that core have to wait. If it did all the work for a packet at once, the timer or a disk would have to wait. So Linux splits the work. The first part, the **top half**, only does what can't wait. The second, the **bottom half**, does the rest shortly afterwards, with interrupts allowed again.
+
+<Scene
+  title="A packet arrives while the shop is running"
+  itemWidth={124}
+  regions={[
+    { id: "nic", label: "Network card", col: 0, row: 0 },
+    { id: "cpu", label: "Core", sub: "what it runs now", col: 1, row: 0, span: 2 },
+    { id: "kern", label: "Kernel memory", sub: "work to do, saved state", col: 0, row: 1, span: 3 },
+  ]}
+  frames={[
+    { caption: "The core is running the shop, which is adding a line to its log buffer. A packet with a new order arrives at the network card.",
+      items: [
+        { id: "s", at: "cpu", label: "the shop", sub: "user mode", tone: "accent" },
+        { id: "p", at: "nic", label: "packet", sub: "a new order", tone: "new" },
+      ], focus: ["nic"] },
+    { caption: "The card copies the packet into the kernel's memory and sends an interrupt. The core stops the shop between two instructions, and its registers are saved. The top half starts, and other interrupts on this core have to wait.",
+      change: [{ id: "s", at: "kern", sub: "registers saved", tone: "dim" }, { id: "p", at: "kern", sub: "not handled yet" }], add: [{ id: "t", at: "cpu", label: "top half", sub: "interrupts wait", tone: "dirty" }],
+      focus: ["cpu"], arrow: { from: "nic", to: "cpu", label: "interrupt" } },
+    { caption: "The top half makes a note that this card has packets to handle, and ends. That takes very little time.",
+      add: [{ id: "n", at: "kern", label: "note", sub: "card has packets", tone: "new" }], focus: ["kern"], arrow: { from: "cpu", to: "kern", label: "note" } },
+    { caption: "The bottom half runs with interrupts allowed again. It takes the packet from memory, finds out which connection it belongs to, and stores the order there for the shop to read.",
+      remove: ["t", "n"], add: [{ id: "b", at: "cpu", label: "bottom half", sub: "interrupts allowed", tone: "accent" }], change: [{ id: "p", at: "kern", sub: "ready to read" }],
+      focus: ["cpu", "kern"] },
+    { caption: "The shop's registers are restored and it continues with the next instruction. It can read the new order with its next `read` system call.",
+      remove: ["b"], change: [{ id: "s", at: "cpu", sub: "user mode", tone: "accent" }, { id: "p", tone: "ok" }], focus: ["cpu"], arrow: { from: "kern", to: "cpu", label: "continue" } },
+  ]}
+/>
+
+</Sub>
+
+<Sub n="6.3" title="Too many interrupts">
+
+During the sale, packets arrive faster and faster. Say each interrupt costs 2 microseconds for stopping, saving, the top half and continuing. This is a round number of our own.
+
+| Packets per second | Time spent on interrupts alone |
+|---|---|
+| 10,000 | 20 ms of every second, 2% of a core |
+| 100,000 | 200 ms, 20% |
+| 500,000 | 1,000 ms, the whole core |
+
+In the last row, no time is left to handle the packets, and the shop doesn't run at all.
+
+When packets arrive this fast, the kernel finds more whenever it looks, and it doesn't need to be told about each one. Linux uses this in a mechanism called **NAPI**. The first packet causes an interrupt, and the kernel then switches the card's interrupts off and collects the packets itself.
+
+<StepSequence
+  title="Many packets, one interrupt"
+  actors={["network card", "kernel"]}
+  messages={[
+    { from: 0, to: 1, label: "interrupt", note: "The first packet arrives and the card sends an interrupt." },
+    { from: 1, to: 0, label: "interrupts off", note: "The top half tells the card to stop sending interrupts and leaves a note for the bottom half. The core still accepts interrupts from the timer and the disk." },
+    { from: 1, to: 0, label: "collect 64", note: "The bottom half collects packets. By default it takes up to 64 in a round, so that other work gets a chance in between." },
+    { from: 1, to: 0, label: "collect 64", note: "More packets have arrived in the meantime. The kernel collects them without any new interrupt." },
+    { from: 1, to: 0, label: "collect 5", note: "This round finds only 5 packets, so the kernel has caught up." },
+    { from: 1, to: 0, label: "interrupts on", note: "The kernel lets the card send interrupts again. The next packet will cause one." },
+  ]}
+/>
+
+On a quiet night each packet gets its own interrupt and is handled at once. During the sale the card sends very few interrupts. [Chapter 10](/topics/10-linux-networking) follows a packet the rest of the way.
+
+</Sub>
+
+<SectionHeading n="07" id="signals">Version 6: let the kernel interrupt a program</SectionHeading>
+
+It is evening, and you press Ctrl-C in the terminal to stop the shop. The key press reaches the kernel, and the kernel knows what Ctrl-C means. But the shop is busy with its own code and hasn't asked for anything. The kernel needs a way to tell it.
+
+<Sub n="7.1" title="Signals">
+
+A **signal** is a short message from the kernel to a process. It is a number that says what happened. One program can also ask the kernel to send a signal to another. These are the ones you'll meet most:
+
+| Signal | Sent when | If the program does nothing |
+|---|---|---|
+| `SIGINT` | You press Ctrl-C | It ends |
+| `SIGTERM` | Another program asks it to stop, as `kill` does | It ends |
+| `SIGKILL` | It must stop now, as with `kill -9` | It ends, and it can't choose otherwise |
+| `SIGSEGV` | It used memory it may not use | It ends |
+| `SIGALRM` | A timer that the program set has run out | It ends |
+
+The kernel notes that a signal is waiting for the process. It looks at this note each time it is about to return to the program, after a system call or an interrupt. If there is a signal, the kernel acts on it before the program continues. Even if the shop makes no system calls, the timer interrupts it every few milliseconds, so the signal doesn't wait long.
+
+With `SIGINT` the shop ends by default. If 37 lines are still in its log buffer, they are lost, as in section 5.
+
+</Sub>
+
+<Sub n="7.2" title="A handler that saves the buffer">
+
+A program can choose a function to run when a signal arrives, a **signal handler**. The kernel stops the program where it is, runs the handler, and then lets the program continue from the same place. The shop could use one that adds the line `shop stopped` to the log, flushes the buffer and exits.
+
+This works nearly every time you try it. But Ctrl-C may arrive while the shop is inside `malloc`, the function that hands out memory. The shop has several threads, so `malloc` uses a <Hover tip="A lock lets only one thread at a time use some shared data. The others wait until it is released. Chapter 13 covers locks.">lock</Hover> to make sure only one of them changes its lists at a time.
+
+<StepSequence
+  title="A handler that needs memory, in the middle of malloc"
+  actors={["shop code", "malloc's lock", "handler"]}
+  messages={[
+    { from: 0, to: 1, label: "take the lock", note: "The shop needs memory for a new order and calls `malloc`. It takes the lock and begins to change its lists." },
+    { from: 0, to: 2, label: "SIGINT", note: "Ctrl-C arrives. The kernel stops this thread inside `malloc`, with the lock still taken, and runs the handler on the same thread." },
+    { from: 2, to: 1, label: "take the lock", note: "The handler needs memory to build its log line, so it calls `malloc` too." },
+    { from: 1, to: 2, label: "wait", note: "The lock is taken, so the handler waits. The code that would release it can only continue when the handler has finished. The thread is stuck for ever." },
+  ]}
+/>
+
+To see it happen, we can send many signals to a program that is always inside `malloc` or `free`. Here a timer sends `SIGALRM` every millisecond, and a second thread reports each second how many were handled. In four seconds there should be about 4,000.
+
+<TryIt what="Call malloc in a signal handler, a thousand times a second" lang="c" toolchain="gcc 14.2 without -O2, Linux 6.12 arm64 VM">
+```c
+#include <pthread.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/time.h>
+#include <unistd.h>
+
+#define SIZE 5000
+
+static volatile sig_atomic_t handled = 0;
+
+static void on_alarm(int sig) {
+    free(malloc(SIZE));                // not safe in a handler
+    handled++;
+}
+
+static void *watch(void *arg) {   // a second thread, only to report
+    for (int s = 1; s <= 4; s++) {
+        sleep(1);
+        printf("after %d s: %d signals handled\n", s, handled);
+    }
+    exit(0);
+}
+
+int main(void) {
+    pthread_t t;
+    sigset_t alrm;
+    sigemptyset(&alrm);
+    sigaddset(&alrm, SIGALRM);
+    signal(SIGALRM, on_alarm);
+
+    // the second thread must not get the signal
+    pthread_sigmask(SIG_BLOCK, &alrm, NULL);
+    pthread_create(&t, NULL, watch, NULL);
+    pthread_sigmask(SIG_UNBLOCK, &alrm, NULL);
+
+    // send SIGALRM every 1,000 microseconds
+    struct itimerval every_ms = { {0, 1000}, {0, 1000} };
+    setitimer(ITIMER_REAL, &every_ms, NULL);
+
+    for (;;) free(malloc(SIZE));       // the normal work
+}
+```
+<Output>
+```text
+after 1 s: 2 signals handled
+after 2 s: 2 signals handled
+after 3 s: 2 signals handled
+after 4 s: 2 signals handled
+```
+</Output>
+</TryIt>
+
+The main thread handled two signals and then got stuck. In two other runs it got stuck during the first. Compile the program without `-O2`, because the compiler may otherwise remove the `malloc` and `free` pairs.
+
+The size matters here. glibc keeps small pieces of memory in a cache for each thread and takes no lock for those. With `SIZE` set to 100, the program handled about 4,000 signals and didn't get stuck. It is still unsafe, because the handler can interrupt a change to the cache.
+
+A program with only one thread may also use `malloc` without a lock. Then the handler works with lists that are only half changed, and it can damage the program's memory. This is what happens in the case study.
+
+A handler can therefore only call functions that are safe at any moment. The manual page `signal-safety(7)` has the list, and calls them **async-signal-safe**. `write` is on it, because it goes straight to the kernel and uses no buffer. A handler that calls `write` should save the variable `errno` first and put it back at the end, since the interrupted code may be about to read it. `printf` and `malloc` aren't on the list.
+
+</Sub>
+
+<Sub n="7.3" title="A handler that only sets a flag">
+
+<Think
+  q="The shop has a main loop that takes an order, handles it, and takes the next. A handler may run at any point in that loop. How can the shop save its buffer when Ctrl-C arrives, without doing anything dangerous in the handler?"
+  hint="The end of each round of the loop is a safe place to flush. The handler only has to pass one piece of information to it."
+>
+The handler sets a variable to 1 and returns. The interrupted code finishes what
+it was doing. At the start of each round, the loop looks at the variable, and
+if it is 1, the shop flushes its log and exits. By then no function is half finished.
+</Think>
+
+In this program, the handler only sets the variable `stop`. The main loop looks at it before each order. When it is set, the program closes the log, which flushes the buffer.
+
+<TryIt what="Stop on Ctrl-C without losing the buffer" lang="c" toolchain="gcc 14.2, Linux 6.12 arm64 VM">
+```c
+#include <signal.h>
+#include <stdio.h>
+#include <unistd.h>
+
+static volatile sig_atomic_t stop = 0;   // safe in a handler
+
+static void on_sigint(int sig) { stop = 1; }
+
+int main(void) {
+    struct sigaction sa = { .sa_handler = on_sigint };
+    sigaction(SIGINT, &sa, NULL);
+
+    FILE *log = fopen("shop.log", "w");
+    int orders = 0;
+    while (!stop) {
+        fprintf(log, "order %d paid\n", 1000 + orders++);
+        sleep(1);                        // wait for an order
+    }
+
+    fclose(log);                         // flushes the buffer
+    printf("stopped, %d orders in the log\n", orders);
+}
+```
+<Output>
+```text
+stopped, 4 orders in the log
+```
+</Output>
+</TryIt>
+
+This run got its `SIGINT` after three and a half seconds. All four lines were in the file afterwards, although the buffer was far from full.
+
+The loop saw the flag at once because `sleep` returns early when a signal arrives. A real shop would be waiting in `read` for the next customer. With `sigaction` as above, `read` returns early too. Handlers installed in other ways can make Linux start the `read` again, and then Ctrl-C seems to do nothing until a customer comes.
+
+<DeepDive kind="detail" title="What if the program is waiting in a system call?" answer="The call can end early with the error EINTR, or it can start again and the flag goes unnoticed. The difference is one setting, SA_RESTART.">
+
+When the handler returns, Linux can either start the interrupted `read` again or make it fail with `EINTR`, "interrupted system call". With the setting `SA_RESTART`, it starts again. On Linux with glibc, the older `signal()` function turns `SA_RESTART` on for you. The code above uses `sigaction` and leaves it off, so `read` returns and the loop can look at the flag.
+
+One gap is left: the signal can arrive after the loop has looked at the flag and just before it starts to wait. To close it, a server often gives itself a **pipe**, a small channel in the kernel with a writing end and a reading end. The handler writes one byte into it. The main loop waits for customers and for the pipe together, using `epoll_wait`, so it wakes up either way. Linux can also deliver signals through a file descriptor, with `signalfd`.
+
+</DeepDive>
+
+</Sub>
+
+<SectionHeading n="08" id="failure">Case study: a log line in a signal handler</SectionHeading>
+
+Most Linux servers are managed over the network through OpenSSH. Its server program, `sshd`, waits for connections and asks each visitor to log in. On 1 July 2024, the security company Qualys [published a flaw in it](https://www.qualys.com/2024/07/01/cve-2024-6387/regresshion.txt), named regreSSHion and numbered CVE-2024-6387. An attacker without any password could run their own code as root, the user who may do nearly everything.
+
+As in section 7.2, a signal handler called a function that uses `malloc`.
+
+<Sub n="8.1" title="The timer and the log line">
+
+`sshd` gives each visitor 120 seconds to log in. For each connection it sets a timer, and when the time is up, the kernel sends `SIGALRM`. The handler wrote a line to the system log, "Timeout before authentication", and ended the process.
+
+To write to the system log, it called `syslog()`. In glibc, `syslog()` puts the local time into the line. In the version Qualys attacked, the first call has to read the time zone file, and for that it calls `malloc`. An attacker decides when to connect and what to send, so they can try to have `sshd` busy inside `malloc` at the moment the 120 seconds end.
+
+`sshd` has one thread, so glibc's `malloc` took no lock, and the handler continued with a half-changed list.
+
+<Scene
+  title="SIGALRM in the middle of malloc, simplified"
+  itemWidth={132}
+  regions={[
+    { id: "run", label: "sshd is running", col: 0, row: 0 },
+    { id: "mem", label: "sshd's memory", sub: "as malloc describes it", col: 1, row: 0, span: 2 },
+  ]}
+  frames={[
+    { caption: "`sshd` is reading a key that the attacker sent, and needs 300 bytes. `malloc` finds a free piece of 1,000 bytes. The sizes are examples of our own.",
+      items: [
+        { id: "m", at: "run", label: "malloc(300)", sub: "for the key", tone: "accent" },
+        { id: "f", at: "mem", label: "free piece", sub: "1,000 bytes" },
+        { id: "o", at: "mem", label: "other data", sub: "in use", tone: "ok" },
+      ], focus: ["run"] },
+    { caption: "It cuts the piece in two and puts the rest back on its list of free pieces. The next step would be to write down the size of the rest, 700 bytes. Until then, that place still holds old bytes from an earlier use of the memory.",
+      items: [
+        { id: "m", at: "run", label: "malloc(300)", sub: "for the key", tone: "accent" },
+        { id: "k", at: "mem", label: "for the key", sub: "300 bytes" },
+        { id: "f", at: "mem", label: "the rest", sub: "size: old bytes", tone: "dirty" },
+        { id: "o", at: "mem", label: "other data", sub: "in use", tone: "ok" },
+      ], focus: ["mem"] },
+    { caption: "At this moment the 120 seconds are over. The kernel stops `sshd` between the two steps and runs the handler, which calls `syslog()`.",
+      change: [{ id: "m", sub: "half finished", tone: "dim" }], add: [{ id: "h", at: "run", label: "handler", sub: "syslog()", tone: "dirty" }], focus: ["run"] },
+    { caption: "`syslog()` calls `malloc` too, and `malloc` reads the old bytes as the size of the free piece. If they came from data that the attacker sent, they can give a much larger number than 700. Then `malloc` hands out memory that includes the data next to it.",
+      change: [{ id: "f", label: "for syslog", sub: "far too large", tone: "bad" }, { id: "o", sub: "covered as well", tone: "bad" }],
+      focus: ["mem"], arrow: { from: "run", to: "mem", label: "malloc" } },
+    { caption: "Two parts of the program now use the same memory, and one overwrites the other. Qualys showed that an attacker can use this to make `sshd` run other code.",
+      change: [{ id: "h", label: "attacker's code", sub: "runs as root", tone: "bad" }], focus: ["run"] },
+  ]}
+/>
+
+This part of `sshd` runs as root, because it has to be able to log in any user. The attacker's code would run as root too. It would still be in user mode, but the kernel allows nearly every request that root makes.
+
+</Sub>
+
+<Sub n="8.2" title="How long it takes to hit the moment">
+
+The gap between the two steps is only a few instructions long. Qualys needed about 10,000 attempts on average in their tests on a 32-bit Debian system. An attacker can make many attempts at once. By default `sshd` keeps up to 100 connections that haven't logged in yet, although it starts to refuse some new ones when 10 are waiting. Each connection is an attempt.
 
 <Estimate
   rows={[
-    { label: "Log lines per second", math: "a busy service", value: "500,000" },
-    { label: "Unbuffered: one write each", math: "500,000 × 600 ns", value: "300 ms/s" },
-    { label: "CPU spent crossing", math: "300 ms of every second", value: "30%" },
-    { label: "Buffered to 4 KB, ~40 lines per write", math: "12,500 × 600 ns", value: "7.5 ms/s" },
+    { label: "Attempts needed on average", math: "measured by Qualys", value: "10,000" },
+    { label: "Attempts per round", math: "100 connections, 120 s each", value: "100" },
+    { label: "Rounds", math: "10,000 / 100", value: "100" },
+    { label: "Time to hit the moment", math: "100 × 120 s = 12,000 s", value: "3 h 20 min" },
   ]}
-  result={{ label: "CPU recovered by adding a buffer", value: "≈ 29% of one core" }}
+  result={{ label: "also guessing a memory address, right half of the time", value: "6 h 40 min" }}
 />
 
-A buffer wins back most of a core's worth of time, and in most logging libraries turning one on is probably a single line of configuration. The price is that buffered data sits in your program's memory until it's flushed, so a crash loses the last few lines.
+This agrees with the 6 to 8 hours that Qualys reports. They had not finished an attack on 64-bit systems, but expected it to be possible.
 
 </Sub>
 
-<Sub n="5.2" title="Other ways to do more per crossing">
+<Sub n="8.3" title="An old fix that was removed">
 
-Buffering collects many small writes into one. The same idea comes in other shapes, and you've probably met some of them. Vectored I/O (`writev` and `readv`) takes an array of buffers, so scattered pieces go out in one call. `sendfile` and `splice` move bytes between two descriptors inside the kernel, so they never come up into your program and back down. `sendmmsg` and `recvmmsg` send or receive many network messages at once, and `epoll` lets a server ask about thousands of connections in one call, which is how the nginx web server and the Redis database cope with so many clients. Each of these trades one crossing per item for one per batch.
+The same flaw had been found in 2006 and fixed with a line in the source code that left the log call out of the handler. In October 2020, [a change that reorganised the logging code](https://github.com/openssh/openssh-portable/commit/752250caabda3dd24635503c4cd689b32a650794) removed that line by accident. The flaw was back in version 8.5p1, and OpenSSH fixed it again in 9.8p1.
 
-io_uring goes a step further, and it gets its own look.
+Linux distributions also added the fix to the older versions they ship. Debian 12, for example, still reports version 9.2p1 [with the fix in it](https://security-tracker.debian.org/tracker/CVE-2024-6387). To find out whether a server is safe, look at the distribution's security notice and compare the full package version.
 
-</Sub>
+The [final fix](https://github.com/openssh/openssh-portable/commit/81c1099d22b81ebfd20a334ce986c4f753b0db29) follows the pattern from section 7.3. In place of the log call, the handler now has one that is safe at any moment:
 
-<Sub n="5.3" title="io_uring: a queue instead of a door">
-
-Buffering and batching make fewer trips. Jens Axboe's **io_uring**, added to Linux in 2019, tries to make trips unnecessary. It sets up two **ring buffers** in memory that both your program and the kernel can see. A ring buffer is a fixed-size queue where entries are added at one end and taken from the other, wrapping around when it reaches the end of its memory. One ring carries your requests to the kernel (submission queue entries, SQEs) and the other carries results back (completion queue entries, CQEs). Each side tracks its position with a pointer, a head for where the next entry is taken and a tail for where the next one is added.
-
-In the ordinary mode, your program fills in as many requests as it likes and then makes one syscall, `io_uring_enter`, to tell the kernel they're there, so a whole batch costs one crossing. With one setup option, `IORING_SETUP_SQPOLL`, even that call goes away, because a kernel thread watches the ring for new entries:
-
-<StepSequence
-  title="An operation through io_uring with SQPOLL"
-  actors={["Your app", "Submission ring", "Kernel poll thread", "Completion ring"]}
-  messages={[
-    { from: 0, to: 1, label: "write SQE", note: "The app writes a submission entry **directly into memory the kernel can already see**. No syscall." },
-    { from: 0, to: 1, label: "advance tail", note: "It advances the ring's tail pointer to publish the entry. Still no syscall." },
-    { from: 2, to: 1, label: "poll", note: "With `IORING_SETUP_SQPOLL`, a **kernel thread polls the ring**, meaning it keeps checking it for new entries, and picks the entry up on its own." },
-    { from: 2, to: 3, label: "post CQE", note: "When the I/O finishes, the kernel writes a completion entry into the completion ring." },
-    { from: 0, to: 3, label: "read CQE", note: "The app reads the result from shared memory. **The data path crossed the border zero times.**" },
-  ]}
-/>
-
-<Why>So why isn't everything built on io_uring?</Why>
-
-It costs you elsewhere: a much harder API, a newer kernel (Linux 5.10 or later is a sensible floor), and, in polled mode, a kernel thread keeping a core busy checking the ring. It changes the shape of your code, so it belongs last in the list of fixes in section 8.2.
-
-So far it's been the program deciding when to cross. The door also opens from the other side, when the kernel comes in without being asked.
-
-</Sub>
-
-<SectionHeading n="06" id="interrupts">Interrupts: the door from the other side</SectionHeading>
-
-<Sub n="6.1" title="A packet arrives while your code runs">
-
-Suppose that while your program is in the middle of formatting a log line, a network packet arrives for some other program on the machine. A **packet** is one small chunk of data sent over a network, and it arrives at the **NIC**, the network interface card, the hardware that sends and receives packets. Your code has no idea, and the NIC can't wait for your code to ask.
-
-So the hardware forces the issue. Here the NIC raises an **interrupt**, a notice from the hardware that makes the processor stop what it's doing and enter the kernel, exactly as a trap would, only without your program asking. A timer chip does the same thing at regular intervals, and that's how the kernel gets to switch between programs. Here's what happens to your thread:
-
-<Scene
-  title="A packet interrupts your thread"
-  regions={[
-    { id: "nic", label: "NIC", sub: "hardware", col: 0, row: 0 },
-    { id: "cpu", label: "CPU core", sub: "running your thread", col: 1, row: 0, span: 2 },
-    { id: "top", label: "Top half", sub: "kernel · must be short", col: 0, row: 1 },
-    { id: "bot", label: "Bottom half", sub: "kernel · does the real work", col: 1, row: 1, span: 2 },
-  ]}
-  itemWidth={108}
-  frames={[
-    { caption: "Your thread is running ordinary code, formatting a log line. A packet arrives at the NIC, for some other program.",
-      items: [
-        { id: "me", at: "cpu", label: "your code", sub: "running", tone: "accent" },
-        { id: "pk", at: "nic", label: "packet", tone: "new" },
-      ],
-      focus: ["nic"] },
-    { caption: "The NIC raises an **interrupt**. The core stops your thread between two instructions and remembers where it was. You didn't ask for this.",
-      change: [{ id: "me", sub: "paused", tone: "dim" }],
-      focus: ["cpu"], arrow: { from: "nic", to: "cpu", label: "interrupt" } },
-    { caption: "The core enters kernel mode, as for a syscall, and runs the interrupt's **top half**. Other interrupts are held back while it runs, so it has to be quick.",
-      add: [{ id: "h", at: "top", label: "handler", sub: "interrupts held back", tone: "accent" }],
-      focus: ["top"], arrow: { from: "cpu", to: "top", label: "enter kernel" } },
-    { caption: "The top half does as little as possible: it tells the NIC the interrupt was received, so the NIC can raise the next one, and it queues the real processing for later.",
-      add: [{ id: "w", at: "bot", label: "work item", sub: "process the packet", tone: "new" }],
-      focus: ["top", "bot"], arrow: { from: "top", to: "nic", label: "acknowledge" } },
-    { caption: "The **bottom half** takes the queued work and does the expensive part, such as passing the packet up through the kernel's networking code. Interrupts are enabled again, so new ones can break in.",
-      remove: ["h"],
-      change: [{ id: "w", tone: "accent" }, { id: "pk", at: "bot" }],
-      focus: ["bot"] },
-    { caption: "Your thread resumes exactly where it stopped. It never saw the interrupt, and the only thing it lost was the time.",
-      remove: ["w"],
-      change: [{ id: "me", sub: "running again", tone: "ok" }, { id: "pk", tone: "ok" }],
-      focus: ["cpu"], arrow: { from: "bot", to: "cpu", label: "resume" } },
-  ]}
-/>
-
-<Why>Why split an interrupt handler in two?</Why>
-
-While a handler runs, interrupts are disabled or restricted, so a long handler leaves the machine unable to respond to anything else for as long as it takes. Linux splits the work. The **top half** acknowledges the device and queues work, and the **bottom half** (which Linux implements as softirqs, tasklets or threaded handlers) does the real processing later, with interrupts enabled.
-
-</Sub>
-
-<Sub n="6.2" title="NAPI: when interrupts are the problem">
-
-Under heavy load there's a flaw in this design. If packets arrive faster than the machine can process them, it spends all its time entering and leaving interrupt handlers, and user programs, yours included, get no processor time at all.
-
-Linux's answer for network cards is called NAPI. When the first packet's interrupt arrives, the driver turns the NIC's interrupts off and switches to **polling**: the kernel keeps asking the NIC "anything yet?" and handles whatever has arrived in batches. Only when the NIC has nothing left does the driver turn interrupts back on. A quiet machine still gets one interrupt per packet, and a flooded one gets very few. The trade is **latency**, how long each packet waits before it's handled, against the ability to make progress at all. [Chapter 10](/topics/10-linux-networking) follows the poll loop through the network stack.
-
-An interrupt stops your thread so the kernel can run. One more mechanism does the reverse, stopping your thread so that some of *your* code can run, and it comes with a rule that's easy to break.
-
-</Sub>
-
-<SectionHeading n="07" id="signals">Signals, and what a handler may do</SectionHeading>
-
-<Sub n="7.1" title="Interrupting your own code">
-
-Suppose someone presses Ctrl-C while your logging program is running. Your program gets told with a **signal**, a numbered notice of an event; Ctrl-C sends the one called `SIGINT`. By default that signal ends the program, but you can register a function to run instead, a **signal handler**. The kernel doesn't wait for a convenient moment. It stops the thread wherever it happens to be, runs the handler, and then lets the thread carry on. The handler runs on the stack of the thread it interrupted (unless you set up a separate one with `sigaltstack`), at whatever instruction that thread was on.
-
-That last fact is the trouble. Suppose your handler wants to log a final line, `interrupted, buy milk unsaved`, using `printf`. Look at what that can do:
-
-<StepSequence
-  title="A signal handler that calls malloc"
-  actors={["Main code", "Allocator lock", "Kernel", "Signal handler"]}
-  messages={[
-    { from: 0, to: 1, label: "lock", note: "Your main code calls `malloc`, which hands out memory from the **heap**, the region your program draws memory from. It takes the allocator's **lock**, a flag only one thread can hold at a time so that nobody else changes the heap's bookkeeping meanwhile, and starts updating its free lists." },
-    { from: 2, to: 0, label: "signal", note: "Ctrl-C arrives as a signal. The kernel interrupts the thread **at whatever instruction it was on**, lock still held." },
-    { from: 2, to: 3, label: "run handler", note: "The thread now runs your handler, on the interrupted thread's stack. The interrupted `malloc` is frozen halfway through." },
-    { from: 3, to: 1, label: "lock?", note: "The handler calls `printf`, which may call `malloc`. It tries to take the **same lock**." },
-    { from: 1, to: 3, label: "wait forever", note: "The lock's owner is this same thread, which can't continue until the handler returns. That's a **deadlock**, two things each waiting for the other, or a corrupted heap if there was no lock." },
-  ]}
-/>
-
-<Why>Why is the list of safe calls inside a handler so short?</Why>
-
-A handler may have interrupted the very function it wants to call, midway through updating that function's state. So POSIX, the standard that Unix-like systems follow, publishes a short list of **async-signal-safe** functions, ones written so that calling them at any moment is harmless. It leaves out `malloc`, `printf` and almost everything else. It does include `write`, the very call this chapter has been timing, so a handler can log a fixed message with one `write()` and no buffer.
-
-Most programs do almost nothing in the handler. It sets a flag, declared `volatile sig_atomic_t` (a type the standard guarantees can be set in one uninterruptible step), or writes one byte into a **pipe**, a pair of descriptors where bytes written to one end can be read from the other. A pipe a program uses to talk to itself this way is called a self-pipe. Then the main loop notices the flag or the byte and does the real work, and that's a safe place to call `printf`.
-
-<Callout label="Common mistake" kind="warn">
-Logging from a signal handler with `printf` or anything that allocates. It probably works in testing, because the signal almost never lands in the middle of `malloc`, and hangs in production, where it eventually does. Set a flag or write to a self-pipe, and do the real work back in the main loop.
-</Callout>
-
-That's every way across the border, in both directions. What's left is finding out how often a real program crosses.
-
-</Sub>
-
-<SectionHeading n="08" id="operating">Counting your crossings</SectionHeading>
-
-<Sub n="8.1" title="Finding the crossings">
-
-Most questions this chapter raised have a tool that answers it on a running program.
-
-```shell
-# How many crossings, and which calls? (sections 3 and 5) Start here.
-strace -c -f ./app              # Linux
-dtruss -c ./app                 # macOS (needs System Integrity Protection relaxed)
-
-# Which call site made them? (section 5)
-perf trace ./app                # Linux
-perf record -e raw_syscalls:sys_enter -g ./app
-
-# How much time goes to the kernel versus your own code? (section 3)
-/usr/bin/time -v ./app 2>&1 | grep -E 'System time|User time'   # Linux; macOS: /usr/bin/time -l
-
-# Is the interrupt load the problem? (section 6, Linux)
-cat /proc/interrupts
-mpstat -P ALL 1                 # %irq and %soft columns
+```c
+_exit(EXIT_LOGIN_GRACE);
 ```
 
-`strace -c` is the first command to run, and most of the time it answers the question. A count of 4 million `write` calls where you expected a few thousand is probably the entire diagnosis.
+The process ends with an <Hover tip="The number a process leaves behind when it ends. Its parent collects it with wait(). Chapter 06 shows this for the shell and make.">exit status</Hover> that stands for "login took too long". The main `sshd` process reads it and writes the log line in its normal loop, where no `malloc` is half finished.
+
+<Decision
+  q="You run a server with a vulnerable sshd, and the fixed version isn't available for your system yet. What can you do?"
+  options={[
+    { name: "Set LoginGraceTime 0", how: "Turn the 120-second timer off in sshd's configuration.", good: ["No timer, so this handler never runs", "One line to change"], bad: ["An attacker can hold all 100 connections open, and nobody else can log in"] },
+    { name: "Patch the old version", how: "Remove the log call from the handler and build sshd again.", good: ["Removes the cause", "Keeps the timer"], bad: ["You have to build and update it yourself", "No log line for a timeout"] },
+    { name: "Limit who can connect", how: "Allow connections to sshd only from addresses you know.", good: ["Strangers can't make any attempts"], bad: ["You need to know the addresses", "The flaw is still there"] },
+  ]}
+>
+The first two are Qualys's own suggestions. If you know the addresses, limit who can connect. Where `sshd` has to stay open to everyone, turn the timer off: being locked out for a while is less serious than giving an attacker root. Install the fixed version when it comes, and set the timer back.
+</Decision>
 
 </Sub>
 
-<Sub n="8.2" title="Reducing crossings, in order">
+<SectionHeading n="09" id="operating">Looking at a real machine</SectionHeading>
 
-Start with buffering, the biggest win for the least effort, and it needs no new API (section 5.1). Next comes batching, with `writev`, `readv`, `sendmmsg` and `recvmmsg`. After that, avoid the copy: `sendfile`, `splice`, or `mmap` (which maps a file into your program's memory) for large file reads, so the data doesn't travel up into your program and back down. io_uring, on Linux 5.10 or newer, comes last, for when you need hundreds of thousands of operations per second and can afford the change in your code.
+Linux counts CPU time separately for the two modes. `time` shows both for one program. Here it is for the logger from section 5, writing one line per call:
 
-</Sub>
+```text
+$ time ./shoplog 16
 
-<Sub n="8.3" title="What you trade for what">
+real	0m0.167s
+user	0m0.040s
+sys	0m0.127s
+```
 
-| You get | You pay | When the bill arrives |
+`user` is time in user mode and `sys` is time in kernel mode, about three quarters of this run. With a 4 KB buffer the whole program takes 2 ms, so most of the 40 ms in user mode probably belongs to the million calls as well.
+
+For the whole machine, `top` shows the same split in its `%Cpu(s)` line: `us` for user mode, `sy` for the kernel, `hi` for top halves and `si` for bottom halves.
+
+<Figure caption="Which command to use next depends on where the CPU time goes.">
+<Tree nodeWidth={150} root={{ label: "CPU time", accent: true, children: [
+  { label: "user mode", sub: "us", children: [{ label: "perf record", sub: "which code?" }] },
+  { label: "the kernel", sub: "sy", children: [{ label: "strace -c", sub: "which calls?" }, { label: "perf record", sub: "few calls? which code?" }] },
+  { label: "interrupts", sub: "hi, si", children: [{ label: "/proc/interrupts", sub: "which device?" }] },
+] }} />
+</Figure>
+
+**Which system calls?** `strace` shows the system calls of a program. With `-c` it only counts them, and `-f` includes child processes and threads. This is the same logger again, with one line per call and then with a 4 KB buffer. Only the rows for `write` are shown:
+
+```text
+$ strace -c ./shoplog 16
+% time     seconds  usecs/call     calls    errors syscall
+100.00    3.780106           3   1000000           write
+
+$ strace -c ./shoplog 4096
+% time     seconds  usecs/call     calls    errors syscall
+100.00    0.017228           4      3907           write
+```
+
+Look at the `calls` column first. If the shop handled 1,000 orders and made 200,000 `write` calls, some code writes in very small pieces. `strace -f -e trace=write ./shop` prints each of them, with the file descriptor and the number of bytes.
+
+If there are few calls and `sy` is still high, the kernel is busy with something else, such as giving the program new memory when it first uses it ([chapter 04](/topics/04-virtual-memory)). `strace` doesn't show that, but `perf record` does.
+
+`strace` stops the program at the start and end of every system call. The logger normally runs for 0.17 seconds, and under `strace -c` it took more than 30. The `seconds` column shows only the CPU time that the kernel spent on the calls, so most of the waiting isn't in it. `sudo perf trace -s ./shop` gives a similar table and slows the program less: the logger took about 10 seconds. The logger is an extreme case, because it does almost nothing except system calls. Still, record only a few seconds on a busy server.
+
+**Which interrupts?** In `/proc/interrupts`, each line is one source and each column is a core. These are three lines from our virtual machine, with some columns on the right left out:
+
+```text
+         CPU0    CPU1    CPU2    CPU3
+ 10:    56788   50785   58170   56733   arch_timer
+ 30:    18855       0       0       0   virtio0-input.0
+ 31:    14143       0       0       0   virtio0-output.0
+```
+
+`arch_timer` is the timer, and each core has its own. `virtio0` is the network card, and all of its interrupts go to core 0. When many packets arrive, core 0 could be full while the others have time left. The numbers count up from the moment the machine started. `watch -d cat /proc/interrupts` shows which ones are changing.
+
+| What you see | Likely cause | What to do |
 |---|---|---|
-| A protected kernel that checks everything | Hundreds of ns per crossing | In any loop that calls per item |
-| vDSO and cached values for cheap calls | You can't tell which is which by reading C | When you benchmark `getpid` and measure nothing |
-| Buffered I/O, far fewer crossings | Data sits in your program's memory until flushed | On a crash, as lost log lines |
-| io_uring, potentially zero syscalls | A harder API and a newer kernel | As complexity, up front |
-| Spectre and Meltdown mitigations keeping you safe | Every crossing got more expensive from 2018 on affected processors | As old benchmarks that won't reproduce |
+| Many `clock_gettime` calls in `strace` | The clock can't be read from the vDSO | See which clock is in use (section 5.3). If the program asks very often, use one answer for several lines |
+| High `si` on one core | One core handles all packets of a network card | Spread them over more cores ([chapter 10](/topics/10-linux-networking)) |
+| The program sometimes hangs when you stop it | Unsafe work in a signal handler | Set a flag in the handler (section 7.3) |
 
-</Sub>
+<SectionHeading n="10" id="summary">Summary</SectionHeading>
 
-<Sub n="8.4" title="Symptom, cause, fix">
+1. Programs run in user mode and can't touch devices or each other's memory. The kernel runs in kernel mode and can.
+2. A system call is the way to ask the kernel. The program puts a number and arguments in registers, and one special instruction changes the mode and jumps to an address the kernel chose.
+3. The kernel makes sure the arguments are allowed, because a program could pass the address of something it may not read.
+4. A small system call takes a hundred nanoseconds or more, even if it does nothing. Buffers collect many small writes into one call. Lines still in a buffer are lost if the program is killed, so flush once a second as well.
+5. The time comes from memory that the kernel shares with every program, so reading it usually needs no system call.
+6. A device interrupts the core when it needs the kernel. The top half is short and the bottom half does the rest. When packets come very fast, the kernel switches the card's interrupts off and collects them itself.
+7. A signal can stop a program in the middle of any function. A handler should only leave a note, such as a flag, and let the main loop do the work.
 
-| Symptom | Likely cause | Fix |
-|---|---|---|
-| High system time you didn't expect | A syscall per item: unbuffered logging, byte-at-a-time reads | `strace -c -f` to find it, then buffer |
-| A syscall benchmark reads ~1 ns | The call is cached in libc and never crosses (`getpid` on macOS) | Benchmark `write` to `/dev/null` instead |
-| An old benchmark won't reproduce | KPTI and Spectre mitigations since 2018 | Compare against a post-2018 baseline |
-| High `%irq` or `%soft` in `mpstat` | Interrupt load starving user threads | Check `/proc/interrupts`; see NAPI and chapter 10 |
-| Process hangs inside a signal handler | A call that isn't async-signal-safe, like `malloc` or `printf` | Set a flag or write to a self-pipe |
+<SectionHeading n="11" id="build">Build this</SectionHeading>
 
-</Sub>
+**Make the logger safe to stop.** Start from the program in section 5.1, on any Linux machine.
 
-<SectionHeading n="09" id="summary">Summary</SectionHeading>
+1. Run it under `strace -c` with buffers of 16 and 4,096 bytes. You should see 1,000,000 and 3,907 `write` calls. The last one writes the 64 lines that didn't fill a buffer.
+2. Make it slow: wait 10 ms after each line with `usleep(10000)`, and number the lines, keeping each one 16 bytes long. A 4 KB buffer now takes about 2.6 seconds to fill.
+3. Press Ctrl-C after a few seconds. The size of the file is a multiple of 4,096 bytes, and the last lines are missing.
+4. Add a handler that sets a flag, and flush before you exit. Now the file should contain every line up to the one where you stopped it.
 
-1. **User code can't touch hardware.** Those instructions fault in user mode, so every disk and network request goes through the kernel, as `buy milk` did in section 3.
-2. **There's one door in.** A trap instruction jumps to a single entry point, and a number in a register picks the service. The kernel checks every pointer and copies the data across.
-3. **A real crossing costs hundreds of nanoseconds**, even for a `write` to `/dev/null` that does no work. A million of them is most of a second.
-4. **Some calls never cross.** `clock_gettime` reads the vDSO or commpage in about 15 ns, and `getpid` on macOS returns a cached value in about a nanosecond. Check with `strace -c` on Linux or `dtruss -c` on macOS.
-5. **Mitigations made crossings dearer in 2018.** KPTI and the Spectre defences add work at the border on affected processors, so old benchmarks don't reproduce.
-6. **Fast code crosses less.** Buffering forty log lines into one `write` cut about 30% of a core to under 1%. Batching, avoiding the copy, and io_uring come after that.
-7. **Interrupts and signals use the door from the other side.** An interrupt handler stays short and leaves the work to a bottom half, and a signal handler sets a flag or writes to a self-pipe and leaves the work to the main loop.
-
-<SectionHeading n="10" id="build">Build this</SectionHeading>
-
-**Measure your own border, and find a call that isn't crossing it.** You already ran the first half of this in sections 1 and 4.
-
-- Time `getpid`, `clock_gettime`, `write` to `/dev/null`, and an empty loop.
-- Confirm with `strace -c` (Linux) or `dtruss -c` (macOS) which ones produce a real syscall. At least one will surprise you.
-- Then write one megabyte to a file, one byte at a time, and again in 4 KB blocks. Compare wall time and the `strace -c` counts.
-
-Your 4 KB version should make about four thousand times fewer crossings (a million against 245) and run much faster. Once you've produced that ratio yourself, buffering stops being advice and becomes an instinct.
-
-<SectionHeading n="11" id="interview">Interview questions</SectionHeading>
+<SectionHeading n="12" id="interview">Interview questions</SectionHeading>
 
 <QA level="beginner" q="Roughly what does a syscall cost, and why isn't it free?">
-A few hundred nanoseconds for a `write` to `/dev/null`, with the exact figure depending on the processor, the operating system and the security mitigations. The cost comes from the controlled crossing: switch privilege level, change stacks, dispatch through a table, check every pointer the caller passed, do the work, then restore everything. Checking matters because user code could change a pointer concurrently, so the kernel copies instead of trusting addresses.
+Around a hundred to a few hundred nanoseconds for a small one. In this chapter, a
+`write` to `/dev/null` took about 130 ns on a Linux virtual machine and 350 ns on macOS.
+
+The core has to change to kernel mode, save the program's registers, find the
+right function, look at the arguments, and then undo all of this. On processors with
+the Meltdown flaw, it also has to change the page table twice.
 </QA>
 
 <QA level="intermediate" q="Why is calling clock_gettime so much cheaper than calling write?">
-It usually isn't a syscall. Linux and macOS both map a small read-only page into every process (the vDSO on Linux, the commpage on macOS) containing code and a timestamp the kernel keeps current. Calling `clock_gettime` jumps into that page and reads the value without ever trapping.
-
-That's about 15 ns against several hundred for `write`, probably forty times cheaper or more. The C looks the same either way, but one call crosses the border and the other doesn't.
+Because it usually makes no system call. The kernel keeps the data for calculating
+the time in memory that every program can read, the vDSO, along with a function
+that uses it. The call stays in user mode and takes about 12 ns. `write` changes
+a file, and only the kernel may do that.
 </QA>
 
 <QA level="intermediate" q="Your service spends 20% of CPU in the kernel and you expected almost none. First step?">
-`strace -c -f`. It gives you syscall counts and time by type in one command, and the answer is usually obvious: a few million `write` calls from unbuffered logging, or a clock read per loop iteration on a virtual machine where the clock can't be read from the shared page.
+First see whether system calls are the reason. Count them with `strace -c -f` on a
+test machine, or a short `perf trace -s` in production. Look for a call that
+happens far more often than the work explains, such as one `write` for every log
+line. At 130 ns each, 20% of a core is about 1.5 million small calls a second, and
+a 4 KB buffer with 16-byte lines divides the number by 256.
 
-At roughly 600 ns each, half a million log lines a second is about 30% of a core spent purely crossing. Buffering to 4 KB blocks cuts that by a factor of forty.
+If there are few calls, the time goes to something else, such as page faults.
+`perf record` shows which kernel functions are running.
 </QA>
 
 <QA level="deep" q="What may you safely call inside a signal handler, and why is the list so short?">
-Only async-signal-safe functions, a short POSIX list. A handler runs at an arbitrary instruction on the interrupted thread's stack, possibly while the interrupted code holds a lock or is midway through updating allocator state.
+Only async-signal-safe functions, which are listed in `signal-safety(7)`. The
+handler can interrupt any function halfway, including the one it wants to call.
+If it interrupts `malloc` and calls `malloc`, it waits for ever for a lock, or it
+works with a half-changed list and damages memory.
 
-Call `malloc` from a handler that interrupted `malloc` and you corrupt the heap or deadlock. The safe pattern is to set a `volatile sig_atomic_t` flag or write one byte to a self-pipe, then do the real work from the main loop.
+`write` and `_exit` are safe, `printf` and `malloc` aren't. The usual solution is
+to set a `volatile sig_atomic_t` flag, or write a byte to a pipe, and do the work
+in the main loop. OpenSSH's flaw CVE-2024-6387 came from a handler that called
+`syslog`.
 </QA>
 
 <QA level="deep" q="How does io_uring reduce syscall cost to nearly zero?">
-By replacing per-operation crossings with shared memory. Two ring buffers, submission and completion, are mapped into both the process and the kernel. The application writes submission entries directly into memory the kernel can already see and advances a tail pointer.
+The program and the kernel share two queues in memory, one for requests and one
+for results. One `io_uring_enter` call can hand over many requests. With
+`IORING_SETUP_SQPOLL`, a kernel thread watches the request queue, and a request
+needs no system call as long as that thread is awake.
 
-With `IORING_SETUP_SQPOLL` a kernel thread polls that ring, so the data path can run with no syscalls at all. You trade a much harder API and a dedicated polling thread for taking the border out of the hot path entirely.
+The work itself still has to be done, and the watching thread uses CPU time.
 </QA>
 
-<SectionHeading n="12" id="resources">Go deeper</SectionHeading>
+<SectionHeading n="13" id="resources">Go deeper</SectionHeading>
 
 <Quiz>
-  <Q q="You benchmark syscall overhead with getpid and measure 2 ns. What went wrong?">
-    On macOS, and on Linux with older glibc, getpid isn't a syscall: libc caches the value at process start. Use something that must reach the kernel, like write to /dev/null, and confirm with strace -c or dtruss -c.
+  <Q q="A million writes of 16 bytes to /dev/null take 188 ms. Why would a million writes of 4,096 bytes take about as long?">
+    /dev/null never looks at the data. Nearly all the time goes to entering and
+    leaving the kernel, which costs the same for any size.
   </Q>
-  <Q q="Why can't you call printf in a signal handler?">
-    It isn't async-signal-safe. A handler may have interrupted stdio or the
-    allocator mid-update, so calling back in can deadlock or corrupt state.
+  <Q q="A program prints its messages at once in a terminal, but nothing appears for a long time when you send the output to a file. Why?">
+    The C library flushes at every newline for a terminal, and only when the buffer
+    is full for a file.
   </Q>
-  <Q q="Unbuffered logging at 500k lines/sec. Roughly what does it cost?">
-    About 30% of a core in crossings alone, at ~600 ns each. Buffering to 4 KB
-    cuts it to under 1%.
-  </Q>
-  <Q q="Why did syscalls get slower in 2018?">
-    Spectre and Meltdown mitigations: page table isolation and predictor
-    flushing across the border. Old benchmarks stopped reproducing.
+  <Q q="Why does Linux switch off a network card's interrupts when it is very busy?">
+    Each interrupt takes time. With very many packets, the core would only accept
+    interrupts and never handle the packets.
   </Q>
 </Quiz>
 
 <CardGrid>
   <WildCard name="Operating Systems: Three Easy Pieces, chapter 6">
-    "Mechanism: Limited Direct Execution" builds the user mode, kernel mode and trap
-    instruction from this chapter one step at a time. Free online at ostep.org.
+    "Limited Direct Execution" builds user mode, kernel mode and system calls one
+    step at a time, with the timer interrupt. Free at ostep.org.
+  </WildCard>
+  <WildCard name="Qualys: regreSSHion">
+    The full report behind the case study. The first pages are readable without a
+    security background, and the rest shows how much work the attack took.
+  </WildCard>
+  <WildCard name="signal-safety(7) and signal(7)">
+    The list of functions that are safe in a handler, and which system calls start
+    again after a signal.
+  </WildCard>
+  <WildCard name="vdso(7)">
+    What is in the shared memory on each kind of processor, and why it exists.
   </WildCard>
   <WildCard name="Jens Axboe: Efficient IO with io_uring">
-    Design document from the author. Short, and the clearest explanation of
-    the ring protocol.
+    The design explained by its author, including how the two queues are shared safely.
   </WildCard>
-  <WildCard name="Linux vDSO(7)">
-    What's in the mapped page and why. Explains the 15 ns row in section 4.
-  </WildCard>
-  <WildCard name="signal-safety(7)">
-    Actual list of what you may call in a handler. Shorter than you expect.
-  </WildCard>
-  <WildCard name="Brendan Gregg: perf trace">
-    Lower-overhead than strace and usable on production traffic, which strace
-    mostly is not.
+  <WildCard name="Brendan Gregg: strace Wow Much Syscall">
+    How much strace can slow a program down, measured, and which tools to use on a
+    busy machine.
   </WildCard>
 </CardGrid>
 
-<SectionHeading n="13" id="related">Related chapters</SectionHeading>
+<SectionHeading n="14" id="related">Related chapters</SectionHeading>
 
 <CardGrid>
-  <WildCard name="The Linux Networking Stack">
-    Interrupts, softirqs and NAPI at full depth, following one packet up to
-    your `read()`. [Chapter 10](/topics/10-linux-networking).
-  </WildCard>
-  <WildCard name="Speculative Execution, Spectre & the Mitigation Tax">
-    Why crossings got more expensive in 2018, and what KPTI does.
-    [Chapter 44](/topics/44-speculative-execution).
+  <WildCard name="Processes, Threads & Scheduling">
+    The timer interrupt, context switches, and how the kernel picks what runs next.
+    [Chapter 06](/topics/06-processes-scheduling).
   </WildCard>
   <WildCard name="Filesystems & the Page Cache">
-    What happens after `read()` and `write()` cross the border.
+    What happens to the log line after `write` returns.
     [Chapter 08](/topics/08-filesystems).
   </WildCard>
+  <WildCard name="The Linux Networking Stack">
+    Interrupts and NAPI in detail, following one packet to a `read` call.
+    [Chapter 10](/topics/10-linux-networking).
+  </WildCard>
+  <WildCard name="Speculative Execution, Spectre & the Mitigation Tax">
+    How Meltdown read kernel memory, and what the fixes cost.
+    [Chapter 44](/topics/44-speculative-execution).
+  </WildCard>
   <WildCard name="eBPF: Running Your Code in the Kernel">
-    Tracing syscalls on a live system with less overhead than strace.
+    Another way to watch system calls on a live machine.
     [Chapter 48](/topics/48-ebpf).
   </WildCard>
 </CardGrid>

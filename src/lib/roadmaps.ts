@@ -86,11 +86,11 @@ export const ROUTES: Route[] = [
         read: [
           { slug: "06-processes-scheduling" },
           { slug: "07-syscalls-kernel-boundary", parts: [
-            { id: "feel-it", label: "§01 A million small writes" },
-            { id: "boundary", label: "§02 Why there's a border" },
-            { id: "crossing", label: "§03 Inside one write()" },
-            { id: "batching", label: "§05 Making fewer trips" },
-            { id: "operating", label: "§08 Counting your crossings" },
+            { id: "boundary", label: "§02 Two modes" },
+            { id: "crossing", label: "§03 One way in" },
+            { id: "feel-it", label: "§04 What one system call costs" },
+            { id: "batching", label: "§05 Making fewer calls" },
+            { id: "operating", label: "§09 Looking at a real machine" },
           ] },
         ],
         body: [
