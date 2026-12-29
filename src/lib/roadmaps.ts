@@ -867,7 +867,7 @@ export const OFF_ROUTE: { slug: string; when: string }[] = [
   { slug: "62-search-engines", when: "when you build search, or Elasticsearch is misbehaving" },
   { slug: "63-rpc-grpc-quic", when: "when you pick between REST, gRPC and HTTP/3, or debug one" },
   { slug: "32-object-storage-s3", when: "when S3 is in your design, which is most of the time" },
-  { slug: "44-speculative-execution", when: "when you want to know where the mitigation tax comes from" },
+  { slug: "44-speculative-execution", when: "when you want to know how a processor's guesses leak data, and what the defences cost" },
   { slug: "45-gpu-architecture", when: "when you work anywhere near ML infrastructure" },
   { slug: "46-linking-loading", when: "when a binary won't start, or you wonder why Go builds are static" },
   { slug: "47-virtualization", when: "when you care what's under your EC2 instance or Firecracker" },
